@@ -1,0 +1,207 @@
+//! Windows screen capture via DXGI Desktop Duplication.
+//!
+//! Captures the primary monitor. The GPU hands us a texture for each changed
+//! frame; we copy it to a CPU-readable staging texture, read the pixels as
+//! BGRA, and hand back a [`Frame`]. When the desktop changes underneath us
+//! (resolution change, a lock screen, a full-screen app taking the output)
+//! the duplication is lost and [`CaptureError::AccessLost`] is returned; the
+//! caller makes a new capturer.
+
+use std::time::Duration;
+
+use windows::core::Interface;
+use windows::Win32::Foundation::{E_FAIL, HMODULE};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
+
+use crate::{CaptureError, Frame, ScreenCapturer};
+
+/// A DXGI Desktop Duplication capturer for the primary monitor.
+pub struct DxgiCapturer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    /// Reused CPU-readable texture; recreated when the frame size changes.
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// True while we hold a frame that must be released before the next acquire.
+    frame_held: bool,
+}
+
+impl DxgiCapturer {
+    /// Creates a capturer for the primary monitor (output 0 of adapter 0).
+    pub fn new() -> Result<Self, CaptureError> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut D3D_FEATURE_LEVEL::default()),
+                Some(&mut context),
+            )
+            .map_err(|e| CaptureError::Other(format!("D3D11CreateDevice failed: {e}")))?;
+
+            let device = device.ok_or_else(|| CaptureError::Other("no D3D11 device".into()))?;
+            let context = context.ok_or_else(|| CaptureError::Other("no D3D11 context".into()))?;
+
+            let duplication = Self::create_duplication(&device)?;
+
+            Ok(Self {
+                device,
+                context,
+                duplication,
+                staging: None,
+                frame_held: false,
+            })
+        }
+    }
+
+    unsafe fn create_duplication(
+        device: &ID3D11Device,
+    ) -> Result<IDXGIOutputDuplication, CaptureError> { unsafe {
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .map_err(|e| CaptureError::Other(format!("cast to IDXGIDevice: {e}")))?;
+        let adapter = dxgi_device
+            .GetAdapter()
+            .map_err(|e| CaptureError::Other(format!("GetAdapter: {e}")))?;
+        let output = adapter
+            .EnumOutputs(0)
+            .map_err(|e| CaptureError::Other(format!("EnumOutputs(0): {e}")))?;
+        let output1: IDXGIOutput1 = output
+            .cast()
+            .map_err(|e| CaptureError::Other(format!("cast to IDXGIOutput1: {e}")))?;
+        output1
+            .DuplicateOutput(device)
+            .map_err(|e| CaptureError::Other(format!("DuplicateOutput: {e}")))
+    }}
+
+    /// Ensures the staging texture matches `width`x`height`, creating it if needed.
+    unsafe fn ensure_staging(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<ID3D11Texture2D, CaptureError> { unsafe {
+        if let Some((tex, w, h)) = &self.staging {
+            if *w == width && *h == height {
+                return Ok(tex.clone());
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        self.device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .map_err(|e| CaptureError::Other(format!("CreateTexture2D (staging): {e}")))?;
+        let tex = tex.ok_or_else(|| CaptureError::Other("no staging texture".into()))?;
+        self.staging = Some((tex.clone(), width, height));
+        Ok(tex)
+    }}
+
+    /// Releases a held frame, if any. Safe to call when none is held.
+    unsafe fn release(&mut self) { unsafe {
+        if self.frame_held {
+            let _ = self.duplication.ReleaseFrame();
+            self.frame_held = false;
+        }
+    }}
+}
+
+impl ScreenCapturer for DxgiCapturer {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Frame, CaptureError> {
+        unsafe {
+            // A frame from the previous call must be released first.
+            self.release();
+
+            let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+
+            self.duplication
+                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
+                .map_err(|e| match e.code() {
+                    c if c == DXGI_ERROR_WAIT_TIMEOUT => CaptureError::Timeout,
+                    c if c == DXGI_ERROR_ACCESS_LOST => CaptureError::AccessLost,
+                    _ => CaptureError::Other(format!("AcquireNextFrame: {e}")),
+                })?;
+            self.frame_held = true;
+
+            let resource = resource.ok_or_else(|| {
+                CaptureError::Other("AcquireNextFrame returned no resource".into())
+            })?;
+            let frame_tex: ID3D11Texture2D = resource
+                .cast()
+                .map_err(|e| CaptureError::Other(format!("cast frame to texture: {e}")))?;
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            frame_tex.GetDesc(&mut desc);
+            let width = desc.Width;
+            let height = desc.Height;
+
+            let staging = self.ensure_staging(width, height)?;
+            self.context.CopyResource(&staging, &frame_tex);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| CaptureError::Other(format!("Map staging: {e}")))?;
+
+            let row_bytes = (width as usize) * 4;
+            let mut data = vec![0u8; row_bytes * height as usize];
+            let src = mapped.pData as *const u8;
+            let pitch = mapped.RowPitch as usize;
+            for y in 0..height as usize {
+                let src_row = src.add(y * pitch);
+                let dst = &mut data[y * row_bytes..(y + 1) * row_bytes];
+                std::ptr::copy_nonoverlapping(src_row, dst.as_mut_ptr(), row_bytes);
+            }
+
+            self.context.Unmap(&staging, 0);
+            self.release();
+
+            if width == 0 || height == 0 {
+                return Err(CaptureError::Other(E_FAIL.message()));
+            }
+
+            Ok(Frame {
+                width,
+                height,
+                stride: width * 4,
+                data,
+            })
+        }
+    }
+}
+
+impl Drop for DxgiCapturer {
+    fn drop(&mut self) {
+        unsafe { self.release() }
+    }
+}

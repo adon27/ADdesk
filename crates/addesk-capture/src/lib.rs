@@ -1,5 +1,11 @@
 //! Screen capture. One backend per platform, behind [`ScreenCapturer`].
 
+#[cfg(windows)]
+pub mod dxgi;
+
+#[cfg(windows)]
+pub use dxgi::DxgiCapturer;
+
 /// One captured picture of the screen, as BGRA bytes, top row first.
 #[derive(Debug, Clone)]
 pub struct Frame {
