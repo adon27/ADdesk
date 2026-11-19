@@ -1,5 +1,10 @@
 //! Video encode and decode (H.264).
 
+pub mod i420;
+pub mod h264;
+
+pub use h264::{CodecError, H264Decoder, H264Encoder};
+
 use addesk_capture::Frame;
 
 /// One encoded video frame.

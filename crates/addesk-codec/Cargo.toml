@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 addesk-capture.workspace = true
+openh264 = "0.6"
