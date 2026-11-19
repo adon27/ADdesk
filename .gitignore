@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.idea/
+.vscode/
+node_modules/
+.wrangler/
+.dev.vars
+*.keystore
+local.properties
