@@ -165,6 +165,11 @@ pub async fn run_host(
                     Event::Connected => {
                         connected = true;
                         tracing::info!("host: connected");
+                        // Frames queued before anyone was watching are stale (and
+                        // may predate the screen as it is now): drop them and ask
+                        // the capture side for a key frame of the current picture.
+                        while handles.video_rx.try_recv().is_ok() {}
+                        let _ = handles.force_keyframe_tx.send(());
                     }
                     Event::ChannelOpen(id, _) if id == control_cid => {
                         control_open = true;
@@ -480,7 +485,7 @@ mod tests {
 
         // Host side.
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
-        let (fk_tx, _fk_rx) = mpsc::unbounded_channel::<()>();
+        let (fk_tx, mut fk_rx) = mpsc::unbounded_channel::<()>();
         let (host_input_tx, mut host_input_rx) = mpsc::unbounded_channel::<InputEvent>();
         let (ctrl_out_tx, ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
         // Queued before the channel opens: must still arrive.
@@ -547,6 +552,13 @@ mod tests {
         .await
         .expect("timed out waiting for ScreenInfo");
         assert_eq!(ctrl, Some((320, 240)));
+
+        // On connect the host drops frames queued before anyone was watching and
+        // asks the capture side for a fresh key frame.
+        let pulse = tokio::time::timeout(Duration::from_secs(10), fk_rx.recv())
+            .await
+            .expect("no key-frame request when the viewer connected");
+        assert_eq!(pulse, Some(()));
 
         // ...and at least one video frame.
         let frame = tokio::time::timeout(Duration::from_secs(10), recv_video_rx.recv())

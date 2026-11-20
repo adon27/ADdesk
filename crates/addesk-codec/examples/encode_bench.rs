@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             Err(CaptureError::Timeout) => {}
-            Err(CaptureError::AccessLost) => capturer = DxgiCapturer::new()?,
+            Err(CaptureError::AccessLost) => capturer = capturer.recreate()?,
             Err(e) => return Err(e.into()),
         }
     }

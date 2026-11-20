@@ -6,6 +6,12 @@ pub mod dxgi;
 #[cfg(windows)]
 pub use dxgi::DxgiCapturer;
 
+#[cfg(windows)]
+pub mod gdi;
+
+#[cfg(windows)]
+pub use gdi::{grab_screen_gdi, make_process_dpi_aware};
+
 /// One captured picture of the screen, as BGRA bytes, top row first.
 #[derive(Debug, Clone)]
 pub struct Frame {

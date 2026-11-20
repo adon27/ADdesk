@@ -15,6 +15,11 @@ slint::include_modules!();
 mod stats;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Physical pixels everywhere (capture, the GDI grab, cursor positions), also
+    // on scaled displays, and before any window library sets its own default.
+    #[cfg(windows)]
+    addesk_capture::make_process_dpi_aware();
+
     let mode = std::env::args().nth(1).unwrap_or_else(|| "loopback".to_string());
     match mode.as_str() {
         "loopback" => run_loopback_app(),
@@ -145,9 +150,9 @@ fn loopback_worker(weak: &slint::Weak<MainWindow>) -> Result<(), Box<dyn std::er
     // The next encoded frame must be a key frame: true at the start and again
     // whenever capture is lost and the capturer (and decoder reference) resync.
     let mut need_key = true;
-    // The first Desktop Duplication frame is blank; skip it so the first thing
-    // shown is real content (and the first *encoded* frame is a real key frame).
-    let mut skip_first = true;
+    // DXGI only reports changes, so the first picture comes from a GDI grab;
+    // otherwise a still screen would show nothing.
+    let mut pending = Some(initial_frame(&capturer)?);
 
     // Rolling statistics over a short window.
     let mut win_start = Instant::now();
@@ -157,21 +162,20 @@ fn loopback_worker(weak: &slint::Weak<MainWindow>) -> Result<(), Box<dyn std::er
     let mut stats_line = String::from("starting…");
 
     loop {
-        let frame = match capturer.next_frame(Duration::from_millis(100)) {
-            Ok(f) => f,
-            Err(CaptureError::Timeout) => continue, // screen still; keep last frame
-            Err(CaptureError::AccessLost) => {
-                capturer = DxgiCapturer::new()?;
-                need_key = true;
-                continue;
-            }
-            Err(e) => return Err(e.into()),
+        let frame = match pending.take() {
+            Some(f) => f,
+            None => match capturer.next_frame(Duration::from_millis(100)) {
+                Ok(f) => f,
+                Err(CaptureError::Timeout) => continue, // screen still; keep last frame
+                Err(CaptureError::AccessLost) => {
+                    capturer = capturer.recreate()?;
+                    need_key = true;
+                    pending = Some(initial_frame(&capturer)?);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            },
         };
-
-        if skip_first {
-            skip_first = false;
-            continue;
-        }
 
         let t0 = Instant::now();
         let encoded = encoder.encode(&frame, need_key)?;
@@ -223,6 +227,18 @@ fn loopback_worker(weak: &slint::Weak<MainWindow>) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// The current picture of the screen, read with GDI. DXGI Desktop Duplication
+/// only reports changes (its first acquire carries no image), so without this a
+/// session that starts on a still screen would show nothing until something
+/// moved. Used at the start and after capture is lost.
+#[cfg(windows)]
+fn initial_frame(
+    capturer: &addesk_capture::DxgiCapturer,
+) -> Result<addesk_capture::Frame, addesk_capture::CaptureError> {
+    let (w, h) = capturer.size();
+    addesk_capture::grab_screen_gdi(w, h)
+}
+
 /// Converts a decoded BGRA [`Frame`] into a Slint RGBA pixel buffer.
 ///
 /// Returns the buffer (which is `Send`) rather than a `slint::Image` (which is
@@ -265,27 +281,28 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut encoder = H264Encoder::new(12_000_000, 60.0)?;
     let mut decoder = H264Decoder::new()?;
 
-    // DXGI yields only changed frames and its first frame is blank, so skip the
-    // first and keep feeding frames until the decoder emits one.
+    // Start from a GDI grab (DXGI only reports changes, so a still screen would
+    // otherwise give nothing), then keep feeding frames until the decoder emits one.
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut skip_first = true;
+    let mut pending = Some(initial_frame(&capturer)?);
     let mut need_key = true;
     let mut decoded = None;
     while Instant::now() < deadline && decoded.is_none() {
-        match capturer.next_frame(Duration::from_millis(200)) {
+        let next = match pending.take() {
+            Some(f) => Ok(f),
+            None => capturer.next_frame(Duration::from_millis(200)),
+        };
+        match next {
             Ok(frame) => {
-                if skip_first {
-                    skip_first = false;
-                    continue;
-                }
                 let e = encoder.encode(&frame, need_key)?;
                 need_key = false;
                 decoded = decoder.decode(&e.data)?;
             }
             Err(CaptureError::Timeout) => continue,
             Err(CaptureError::AccessLost) => {
-                capturer = DxgiCapturer::new()?;
+                capturer = capturer.recreate()?;
                 need_key = true;
+                pending = Some(initial_frame(&capturer)?);
             }
             Err(e) => return Err(e.into()),
         }
@@ -394,17 +411,35 @@ const SHARP_BITRATE: u32 = 250_000_000;
 /// How long the screen must be unchanged before the sharp frame is sent.
 const SHARPEN_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Captures and encodes frames, sending encoded H.264 to the transport. Blocks
-/// on the bounded channel when the viewer is not yet draining, which naturally
-/// paces capture to the link.
+/// What happened to a frame offered to the transport.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Encoded and queued for the viewer.
+    Yes,
+    /// The queue was full (no viewer yet, or it is behind): not encoded.
+    Busy,
+    /// The transport has gone away: the session is over.
+    Closed,
+}
+
+/// Captures and encodes frames, sending encoded H.264 to the transport.
 ///
+/// - The first picture comes from a GDI grab ([`initial_frame`]), because DXGI
+///   only reports changes: on a still screen a viewer would otherwise see
+///   nothing. The same happens after capture is lost.
+/// - It never blocks on the transport. If the queue is full (no viewer
+///   connected yet, or it has fallen behind), the frame is not encoded and a
+///   key frame is owed instead, so the viewer resumes from the *current*
+///   picture rather than an old backlog. The transport empties the queue and
+///   asks for a key frame when a viewer connects.
 /// - Pointer-only updates never reach here (the capturer filters them), and a
 ///   frame identical to the last one is skipped, so a still screen costs no
 ///   encoding.
 /// - After [`SHARPEN_AFTER`] of stillness, the last frame is sent once more as a
 ///   high-bitrate key frame, so text sharpens when you stop moving.
-/// - A key-frame request is honoured even on a still screen (re-encoding the
-///   last frame), so a viewer that lost a packet recovers without waiting.
+/// - Owed key frames go out even on a still screen (re-encoding the last
+///   frame), retried every 100 ms until there is room.
 /// - About once a second, `HostStats` go to the viewer for its overlay.
 #[cfg(windows)]
 fn capture_encode_loop(
@@ -413,118 +448,155 @@ fn capture_encode_loop(
     mut force_key_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     stats_tx: tokio::sync::mpsc::UnboundedSender<addesk_core::proto::ControlMessage>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use addesk_capture::{CaptureError, DxgiCapturer, Frame, ScreenCapturer};
+    use addesk_capture::{CaptureError, Frame, ScreenCapturer};
     use addesk_codec::{H264Encoder, VideoEncoder};
     use addesk_core::proto::ControlMessage;
     use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::error::TrySendError;
 
+    let verbose = std::env::var_os("ADDESK_VERBOSE").is_some();
+    let simulate_still = std::env::var_os("ADDESK_SIMULATE_STILL").is_some();
     let mut encoder = H264Encoder::new(BASE_BITRATE, 60.0)?;
+
+    // `last` is the newest picture of the screen; `dirty` means it has not been
+    // sent yet; `need_key` means the next frame sent must be a key frame.
+    let mut last: Frame = initial_frame(&capturer)?;
+    if verbose {
+        eprintln!("host: first picture from a GDI grab ({}x{})", last.width, last.height);
+    }
+    let mut dirty = true;
     let mut need_key = true;
-    let mut last: Option<Frame> = None;
     let mut last_change = Instant::now();
-    let mut sharpened = true; // nothing to sharpen until the first frame
+    let mut sharpened = false;
 
     // Statistics window.
+    #[derive(Default)]
+    struct Window {
+        frames: u32,
+        encode: Duration,
+        bytes: u64,
+    }
     let mut win_start = Instant::now();
-    let mut win_frames = 0u32;
-    let mut win_encode = Duration::ZERO;
-    let mut win_bytes = 0u64;
+    let mut win = Window::default();
 
-    // Encodes `frame`, sends it, and records statistics. Returns false once the
-    // transport has gone away (session ended).
-    let send = |encoder: &mut H264Encoder,
-                    frame: &Frame,
-                    key: bool,
-                    frames: &mut u32,
-                    encode_time: &mut Duration,
-                    bytes: &mut u64|
-     -> Result<bool, Box<dyn std::error::Error>> {
+    // Encodes `frame` and queues it, unless the queue is full.
+    let offer = |encoder: &mut H264Encoder,
+                 frame: &Frame,
+                 key: bool,
+                 win: &mut Window|
+     -> Result<Sent, Box<dyn std::error::Error>> {
+        if video_tx.is_closed() {
+            return Ok(Sent::Closed);
+        }
+        // Only this thread sends, so a free slot now is still free after encoding.
+        if video_tx.capacity() == 0 {
+            return Ok(Sent::Busy);
+        }
         let t = Instant::now();
         let encoded = encoder.encode(frame, key)?;
-        *encode_time += t.elapsed();
-        *frames += 1;
-        *bytes += encoded.data.len() as u64;
-        Ok(video_tx.blocking_send(encoded.data).is_ok())
+        win.encode += t.elapsed();
+        win.frames += 1;
+        win.bytes += encoded.data.len() as u64;
+        Ok(match video_tx.try_send(encoded.data) {
+            Ok(()) => Sent::Yes,
+            Err(TrySendError::Full(_)) => Sent::Busy,
+            Err(TrySendError::Closed(_)) => Sent::Closed,
+        })
     };
 
     loop {
-        // Honour any pending key-frame requests from the viewer.
+        // Key-frame requests: from the viewer, or from the transport when a
+        // viewer connects.
         while force_key_rx.try_recv().is_ok() {
             need_key = true;
         }
 
-        match capturer.next_frame(Duration::from_millis(100)) {
+        // ADDESK_SIMULATE_STILL=1 ignores every change DXGI reports, which is
+        // what a perfectly still screen looks like (for testing on a PC whose
+        // screen never stops moving).
+        let captured = if simulate_still {
+            std::thread::sleep(Duration::from_millis(100));
+            Err(CaptureError::Timeout)
+        } else {
+            capturer.next_frame(Duration::from_millis(100))
+        };
+        match captured {
             Ok(frame) => {
-                let unchanged = last
-                    .as_ref()
-                    .is_some_and(|l| l.width == frame.width && l.data == frame.data);
-                if !unchanged || need_key {
-                    let key = need_key;
-                    need_key = false;
-                    if !send(&mut encoder, &frame, key, &mut win_frames, &mut win_encode, &mut win_bytes)? {
-                        break;
-                    }
-                    if !unchanged {
-                        last_change = Instant::now();
-                        sharpened = false;
-                    }
-                    last = Some(frame);
+                let unchanged = last.width == frame.width && last.data == frame.data;
+                if !unchanged {
+                    last = frame;
+                    dirty = true;
+                    last_change = Instant::now();
+                    sharpened = false;
                 }
             }
-            Err(CaptureError::Timeout) => {
-                if let Some(frame) = last.as_ref() {
-                    if need_key {
-                        // A viewer asked for a key frame while the screen is still.
-                        need_key = false;
-                        if !send(&mut encoder, frame, true, &mut win_frames, &mut win_encode, &mut win_bytes)? {
-                            break;
-                        }
-                    } else if !sharpened && last_change.elapsed() >= SHARPEN_AFTER {
-                        // Still for a moment: send one sharp frame, then go back
-                        // to the normal bitrate.
-                        sharpened = true;
-                        encoder.set_bitrate(SHARP_BITRATE)?;
-                        encoder.force_key_frame();
-                        let (bytes_before, t) = (win_bytes, Instant::now());
-                        let ok = send(&mut encoder, frame, true, &mut win_frames, &mut win_encode, &mut win_bytes)?;
-                        encoder.set_bitrate(BASE_BITRATE)?;
-                        if std::env::var_os("ADDESK_VERBOSE").is_some() {
-                            eprintln!(
-                                "host: sharp frame {} KB in {:.1} ms",
-                                (win_bytes - bytes_before) / 1024,
-                                t.elapsed().as_secs_f64() * 1000.0
-                            );
-                        }
-                        if !ok {
-                            break;
-                        }
-                    }
-                }
-            }
+            Err(CaptureError::Timeout) => {} // screen unchanged
             Err(CaptureError::AccessLost) => {
-                capturer = DxgiCapturer::new()?;
+                capturer = capturer.recreate()?;
+                last = initial_frame(&capturer)?;
+                dirty = true;
                 need_key = true;
-                last = None;
+                last_change = Instant::now();
+                sharpened = false;
             }
             Err(e) => return Err(e.into()),
+        }
+
+        // Send whatever is owed: a new picture, or a key frame.
+        if dirty || need_key {
+            match offer(&mut encoder, &last, need_key, &mut win)? {
+                Sent::Yes => {
+                    dirty = false;
+                    need_key = false;
+                    // Whatever was just sent is at the normal bitrate, so the
+                    // sharp frame is owed again, 400 ms after it. (This also
+                    // covers a key frame re-sent when a viewer connects: one
+                    // sharpened before anyone watched was thrown away.)
+                    sharpened = false;
+                    last_change = Instant::now();
+                }
+                // A frame of the chain was skipped: the next one must stand alone.
+                Sent::Busy => need_key = true,
+                Sent::Closed => break,
+            }
+        } else if !sharpened && last_change.elapsed() >= SHARPEN_AFTER {
+            // Still for a moment: send one sharp key frame, then go back to the
+            // normal bitrate. If there is no room, try again next time round.
+            encoder.set_bitrate(SHARP_BITRATE)?;
+            encoder.force_key_frame();
+            let (bytes_before, t) = (win.bytes, Instant::now());
+            let sent = offer(&mut encoder, &last, true, &mut win)?;
+            encoder.set_bitrate(BASE_BITRATE)?;
+            match sent {
+                Sent::Yes => {
+                    sharpened = true;
+                    if verbose {
+                        eprintln!(
+                            "host: sharp frame {} KB in {:.1} ms",
+                            (win.bytes - bytes_before) / 1024,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                }
+                Sent::Busy => {}
+                Sent::Closed => break,
+            }
         }
 
         let elapsed = win_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
             let secs = elapsed.as_secs_f64();
             let _ = stats_tx.send(ControlMessage::HostStats {
-                fps: (win_frames as f64 / secs) as f32,
-                encode_ms: if win_frames > 0 {
-                    (win_encode.as_secs_f64() * 1000.0 / win_frames as f64) as f32
+                fps: (win.frames as f64 / secs) as f32,
+                encode_ms: if win.frames > 0 {
+                    (win.encode.as_secs_f64() * 1000.0 / win.frames as f64) as f32
                 } else {
                     0.0
                 },
-                kbps: (win_bytes as f64 * 8.0 / 1000.0 / secs) as u32,
+                kbps: (win.bytes as f64 * 8.0 / 1000.0 / secs) as u32,
             });
             win_start = Instant::now();
-            win_frames = 0;
-            win_encode = Duration::ZERO;
-            win_bytes = 0;
+            win = Window::default();
         }
     }
     Ok(())

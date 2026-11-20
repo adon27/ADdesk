@@ -34,6 +34,8 @@ pub struct DxgiCapturer {
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     /// True while we hold a frame that must be released before the next acquire.
     frame_held: bool,
+    /// Frames acquired so far (for diagnostics).
+    acquires: u64,
 }
 
 impl DxgiCapturer {
@@ -66,8 +68,20 @@ impl DxgiCapturer {
                 duplication,
                 staging: None,
                 frame_held: false,
+                acquires: 0,
             })
         }
+    }
+
+    /// Replaces this capturer with a fresh one, for example after
+    /// [`CaptureError::AccessLost`]. Only one duplication of an output can exist
+    /// in a process at a time (a second `DuplicateOutput` fails with
+    /// E_INVALIDARG), so the old one is dropped *before* the new one is made.
+    /// Use this instead of `capturer = DxgiCapturer::new()?`, which builds the
+    /// new one while the old one is still alive.
+    pub fn recreate(self) -> Result<Self, CaptureError> {
+        drop(self);
+        Self::new()
     }
 
     /// The size of the captured screen in pixels, without waiting for a frame.
@@ -158,11 +172,14 @@ impl ScreenCapturer for DxgiCapturer {
                     _ => CaptureError::Other(format!("AcquireNextFrame: {e}")),
                 })?;
             self.frame_held = true;
+            self.acquires += 1;
+            let debug = std::env::var_os("ADDESK_CAPTURE_DEBUG").is_some();
 
             // LastPresentTime == 0 means only the mouse pointer changed: the
             // desktop image is the same as last time. Report "no new frame" so
             // callers don't copy and re-encode an identical picture.
-            if info.LastPresentTime == 0 {
+            let pointer_only = info.LastPresentTime == 0;
+            if pointer_only && !debug {
                 self.release();
                 return Err(CaptureError::Timeout);
             }
@@ -202,6 +219,22 @@ impl ScreenCapturer for DxgiCapturer {
 
             if width == 0 || height == 0 {
                 return Err(CaptureError::Other(E_FAIL.message()));
+            }
+
+            if debug {
+                let nonzero = data.chunks_exact(4).filter(|p| p[0] | p[1] | p[2] != 0).count();
+                eprintln!(
+                    "capture: acquire #{} last_present={} accumulated={} pointer_only={} \
+                     image_nonzero={:.1}%",
+                    self.acquires,
+                    info.LastPresentTime,
+                    info.AccumulatedFrames,
+                    pointer_only,
+                    nonzero as f64 * 100.0 / (data.len() / 4) as f64
+                );
+                if pointer_only {
+                    return Err(CaptureError::Timeout);
+                }
             }
 
             Ok(Frame {

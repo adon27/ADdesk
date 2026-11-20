@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(CaptureError::Timeout) => {}
             Err(CaptureError::AccessLost) => {
-                capturer = DxgiCapturer::new()?;
+                capturer = capturer.recreate()?;
             }
             Err(e) => return Err(e.into()),
         }
