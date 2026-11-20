@@ -30,7 +30,15 @@ use str0m::net::{Protocol, Receive};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+use addesk_proto::input::{InputPacket, Lane, MoveFilter, Sequencer};
 use addesk_proto::{wire, ControlMessage, InputEvent, PROTOCOL_VERSION};
+use str0m::channel::{ChannelConfig, Reliability};
+
+/// Label of the reliable, ordered input channel (keys, buttons, wheel, and the
+/// position a click belongs to).
+const INPUT_LABEL: &str = "input";
+/// Label of the unordered, no-retransmit channel for free mouse movement.
+const MOVES_LABEL: &str = "input-moves";
 
 /// Handles the host side uses to talk to the rest of the app.
 pub struct HostHandles {
@@ -192,7 +200,16 @@ pub async fn run_host(
     // send-only H.264 track.
     let mut change = rtc.sdp_api();
     let control_cid = change.add_channel("control".to_string());
-    let input_cid = change.add_channel("input".to_string());
+    let input_cid = change.add_channel(INPUT_LABEL.to_string());
+    // Mouse moves: unordered, never retransmitted. A lost move is replaced by
+    // the next one, and nothing waits behind it (task 5.4).
+    let moves_cid = change.add_channel_with_config(ChannelConfig {
+        label: MOVES_LABEL.to_string(),
+        ordered: false,
+        reliability: Reliability::MaxRetransmits { retransmits: 0 },
+        ..Default::default()
+    });
+    let mut move_filter = MoveFilter::new();
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
     let (offer, pending) = change.apply().ok_or(TransportError::NoChanges)?;
 
@@ -251,9 +268,12 @@ pub async fn run_host(
                             let _ = handles.force_keyframe_tx.send(());
                         }
                     }
-                    Event::ChannelData(d) if d.id == input_cid => {
-                        if let Ok(event) = wire::decode::<InputEvent>(&d.data) {
-                            let _ = handles.input_tx.send(event);
+                    Event::ChannelData(d) if d.id == input_cid || d.id == moves_cid => {
+                        let lane = if d.id == moves_cid { Lane::Moves } else { Lane::Reliable };
+                        if let Ok(packet) = wire::decode::<InputPacket>(&d.data) {
+                            for event in move_filter.accept(lane, packet) {
+                                let _ = handles.input_tx.send(event);
+                            }
                         }
                     }
                     // The viewer's str0m asks for a key frame (e.g. after loss).
@@ -354,8 +374,11 @@ pub async fn run_viewer(
     tracing::info!("viewer: negotiated; waiting for video");
 
     let mut video_mid: Option<Mid> = None;
-    // The input channel's id, learned when the host opens it.
+    // The input channels' ids, learned when the host opens them.
     let mut input_cid: Option<ChannelId> = None;
+    let mut moves_cid: Option<ChannelId> = None;
+    // Numbers input events and picks their channel (task 5.4).
+    let mut sequencer = Sequencer::new();
     let mut buf = vec![0u8; 2000];
 
     loop {
@@ -367,7 +390,8 @@ pub async fn run_viewer(
                 }
                 Output::Event(event) => match event {
                     Event::Connected => tracing::info!("viewer: connected"),
-                    Event::ChannelOpen(id, label) if label == "input" => input_cid = Some(id),
+                    Event::ChannelOpen(id, label) if label == INPUT_LABEL => input_cid = Some(id),
+                    Event::ChannelOpen(id, label) if label == MOVES_LABEL => moves_cid = Some(id),
                     Event::PeerStats(s) => {
                         // PeerStats.rtt comes from congestion feedback, which
                         // only the sender has; a viewer falls back to the ICE
@@ -429,7 +453,22 @@ pub async fn run_viewer(
             // A closed input source (None) just disables this branch: a viewer
             // that stops sending input keeps watching.
             Some(event) = handles.input_rx.recv(), if input_cid.is_some() => {
-                send_input(&mut rtc, input_cid.unwrap(), &event);
+                let reliable = input_cid.unwrap();
+                for (lane, packet) in sequencer.route(event) {
+                    let cid = match lane {
+                        Lane::Reliable => reliable,
+                        // Free moves only ever go on the moves channel: on the
+                        // reliable one the host would take them for a click's
+                        // pinned position. Until it opens (a moment at session
+                        // start) they are dropped; clicks still carry their own
+                        // position.
+                        Lane::Moves => match moves_cid {
+                            Some(cid) => cid,
+                            None => continue,
+                        },
+                    };
+                    send_input(&mut rtc, cid, &packet);
+                }
             }
         }
     }
@@ -514,9 +553,9 @@ fn send_control(rtc: &mut Rtc, cid: ChannelId, msg: &ControlMessage) {
     }
 }
 
-/// Sends an input event on the input data channel, if it is open.
-fn send_input(rtc: &mut Rtc, cid: ChannelId, event: &InputEvent) {
-    if let Ok(bytes) = wire::encode(event) {
+/// Sends an input packet on an input data channel, if it is open.
+fn send_input(rtc: &mut Rtc, cid: ChannelId, packet: &InputPacket) {
+    if let Ok(bytes) = wire::encode(packet) {
         if let Some(mut channel) = rtc.channel(cid) {
             let _ = channel.write(true, &bytes);
         }
@@ -750,18 +789,73 @@ mod tests {
             pressed: true,
         };
         // Send a few times; the input channel may still be opening on the first.
+        // Then a mouse sequence (task 5.4): moves, a click, and free moves that
+        // can only arrive through the unordered "input-moves" channel.
+        let press = InputEvent::MouseButton {
+            button: addesk_proto::MouseButton::Left,
+            pressed: true,
+        };
+        let release = InputEvent::MouseButton {
+            button: addesk_proto::MouseButton::Left,
+            pressed: false,
+        };
         tokio::spawn(async move {
             for _ in 0..20 {
                 if send_input_tx.send(sent).is_err() {
-                    break;
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            for i in 0..=10u32 {
+                let t = i as f32 / 10.0;
+                let _ = send_input_tx.send(InputEvent::MouseMove { x: 0.1 + 0.15 * t, y: 0.1 + 0.65 * t });
+            }
+            let _ = send_input_tx.send(press);
+            let _ = send_input_tx.send(release);
+            for _ in 0..20 {
+                let _ = send_input_tx.send(InputEvent::MouseMove { x: 0.6, y: 0.4 });
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
         let got = tokio::time::timeout(Duration::from_secs(10), host_input_rx.recv())
             .await
             .expect("timed out waiting for input event at the host");
         assert_eq!(got, Some(sent), "host received the wrong input event");
+
+        // The click lands at the last position before it, and the free moves
+        // after it arrive.
+        let mouse = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut events = Vec::new();
+            while let Some(e) = host_input_rx.recv().await {
+                let done = matches!(e, InputEvent::MouseMove { x, .. } if x == 0.6)
+                    && events.contains(&release);
+                events.push(e);
+                if done {
+                    break;
+                }
+            }
+            events
+        })
+        .await
+        .expect("timed out waiting for the mouse sequence at the host");
+        let at_press = mouse
+            .iter()
+            .position(|e| *e == press)
+            .expect("the press never reached the host");
+        let pointer_at_press = mouse[..at_press]
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                InputEvent::MouseMove { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("no position before the press");
+        assert_eq!(pointer_at_press, (0.25, 0.75), "the click did not land at its position");
+        assert_eq!(mouse[at_press + 1], release, "release did not follow the press");
+        assert!(
+            mouse[at_press..].iter().any(|e| matches!(e, InputEvent::MouseMove { x, .. } if *x == 0.6)),
+            "free moves after the click never arrived (moves channel)"
+        );
 
         // The host's queued HostStats reaches the viewer (after ScreenInfo).
         let stats = tokio::time::timeout(Duration::from_secs(10), async {
