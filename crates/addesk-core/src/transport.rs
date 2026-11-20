@@ -34,6 +34,8 @@ use addesk_proto::input::{InputPacket, Lane, MoveFilter, Sequencer};
 use addesk_proto::{wire, ControlMessage, InputEvent, PROTOCOL_VERSION};
 use str0m::channel::{ChannelConfig, Reliability};
 
+/// Label of the reliable control channel (both directions).
+const CONTROL_LABEL: &str = "control";
 /// Label of the reliable, ordered input channel (keys, buttons, wheel, and the
 /// position a click belongs to).
 const INPUT_LABEL: &str = "input";
@@ -52,6 +54,10 @@ pub struct HostHandles {
     /// Extra control messages for the viewer (for example `HostStats`). Sent
     /// once the control channel is open; earlier ones wait in the channel.
     pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    /// Control messages from the viewer, other than `RequestKeyFrame` (which
+    /// the transport handles itself): for example the latency probe's
+    /// `ProbeMotion`. Dropping the receiver is fine; they are then ignored.
+    pub control_in_tx: mpsc::UnboundedSender<ControlMessage>,
     /// The network's estimate of the bandwidth available for sending, in bits
     /// per second (0 until the first estimate). The capture side sets the
     /// encoder's bitrate from it. A watch channel: only the latest value matters.
@@ -77,6 +83,9 @@ pub struct ViewerHandles {
     pub input_rx: mpsc::UnboundedReceiver<InputEvent>,
     /// Network statistics from the WebRTC stack, about once a second.
     pub net_tx: mpsc::UnboundedSender<NetStats>,
+    /// Control messages to send to the host (for example `ProbeMotion`). Sent
+    /// once the control channel is open; earlier ones wait.
+    pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
 }
 
 /// Network statistics the viewer reports for its overlay.
@@ -199,7 +208,7 @@ pub async fn run_host(
     // Offer: a reliable control channel, a reliable input channel, and a
     // send-only H.264 track.
     let mut change = rtc.sdp_api();
-    let control_cid = change.add_channel("control".to_string());
+    let control_cid = change.add_channel(CONTROL_LABEL.to_string());
     let input_cid = change.add_channel(INPUT_LABEL.to_string());
     // Mouse moves: unordered, never retransmitted. A lost move is replaced by
     // the next one, and nothing waits behind it (task 5.4).
@@ -262,10 +271,14 @@ pub async fn run_host(
                         );
                     }
                     Event::ChannelData(d) if d.id == control_cid => {
-                        if let Ok(ControlMessage::RequestKeyFrame) =
-                            wire::decode::<ControlMessage>(&d.data)
-                        {
-                            let _ = handles.force_keyframe_tx.send(());
+                        match wire::decode::<ControlMessage>(&d.data) {
+                            Ok(ControlMessage::RequestKeyFrame) => {
+                                let _ = handles.force_keyframe_tx.send(());
+                            }
+                            Ok(msg) => {
+                                let _ = handles.control_in_tx.send(msg);
+                            }
+                            Err(_) => {}
                         }
                     }
                     Event::ChannelData(d) if d.id == input_cid || d.id == moves_cid => {
@@ -377,6 +390,7 @@ pub async fn run_viewer(
     // The input channels' ids, learned when the host opens them.
     let mut input_cid: Option<ChannelId> = None;
     let mut moves_cid: Option<ChannelId> = None;
+    let mut control_cid: Option<ChannelId> = None;
     // Numbers input events and picks their channel (task 5.4).
     let mut sequencer = Sequencer::new();
     let mut buf = vec![0u8; 2000];
@@ -392,6 +406,7 @@ pub async fn run_viewer(
                     Event::Connected => tracing::info!("viewer: connected"),
                     Event::ChannelOpen(id, label) if label == INPUT_LABEL => input_cid = Some(id),
                     Event::ChannelOpen(id, label) if label == MOVES_LABEL => moves_cid = Some(id),
+                    Event::ChannelOpen(id, label) if label == CONTROL_LABEL => control_cid = Some(id),
                     Event::PeerStats(s) => {
                         // PeerStats.rtt comes from congestion feedback, which
                         // only the sender has; a viewer falls back to the ICE
@@ -452,6 +467,9 @@ pub async fn run_viewer(
             }
             // A closed input source (None) just disables this branch: a viewer
             // that stops sending input keeps watching.
+            Some(msg) = handles.control_out_rx.recv(), if control_cid.is_some() => {
+                send_control(&mut rtc, control_cid.unwrap(), &msg);
+            }
             Some(event) = handles.input_rx.recv(), if input_cid.is_some() => {
                 let reliable = input_cid.unwrap();
                 for (lane, packet) in sequencer.route(event) {
@@ -635,6 +653,7 @@ mod tests {
                 force_keyframe_tx: fk_tx,
                 input_tx,
                 control_out_rx: ctrl_rx,
+                control_in_tx: mpsc::unbounded_channel().0,
                 estimate_tx,
                 max_bitrate_bps: ceiling,
             },
@@ -643,10 +662,17 @@ mod tests {
         let (ctx, _crx) = mpsc::unbounded_channel::<ControlMessage>();
         let (_itx, irx) = mpsc::unbounded_channel::<InputEvent>();
         let (ntx, _nrx) = mpsc::unbounded_channel::<NetStats>();
+        let (_cotx, corx) = mpsc::unbounded_channel::<ControlMessage>();
         let viewer = tokio::spawn(run_viewer(
             SocketAddr::new(ip, port),
             ip,
-            ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx },
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: ctx,
+                input_rx: irx,
+                net_tx: ntx,
+                control_out_rx: corx,
+            },
         ));
         tokio::spawn(async move { while vrx.recv().await.is_some() {} });
         // ~30 fps of changing 640x360 content.
@@ -707,6 +733,7 @@ mod tests {
         };
         ctrl_out_tx.send(host_stats.clone()).unwrap();
         let (estimate_tx, mut estimate_rx) = tokio::sync::watch::channel(0u32);
+        let (host_ctrl_in_tx, mut host_ctrl_in_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let host = tokio::spawn(run_host(
             listener,
             ip,
@@ -716,6 +743,7 @@ mod tests {
                 force_keyframe_tx: fk_tx,
                 input_tx: host_input_tx,
                 control_out_rx: ctrl_out_rx,
+                control_in_tx: host_ctrl_in_tx,
                 estimate_tx,
                 max_bitrate_bps: 12_000_000,
             },
@@ -726,6 +754,9 @@ mod tests {
         let (recv_ctrl_tx, mut recv_ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let (send_input_tx, send_input_rx) = mpsc::unbounded_channel::<InputEvent>();
         let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetStats>();
+        let (viewer_ctrl_tx, viewer_ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        // Queued before the channel opens: must still reach the host.
+        viewer_ctrl_tx.send(ControlMessage::ProbeMotion { on: true }).unwrap();
         let viewer = tokio::spawn(run_viewer(
             SocketAddr::new(ip, port),
             ip,
@@ -734,6 +765,7 @@ mod tests {
                 control_tx: recv_ctrl_tx,
                 input_rx: send_input_rx,
                 net_tx,
+                control_out_rx: viewer_ctrl_rx,
             },
         ));
 
@@ -766,6 +798,12 @@ mod tests {
         .await
         .expect("timed out waiting for ScreenInfo");
         assert_eq!(ctrl, Some((320, 240)));
+
+        // Control messages flow viewer -> host too (the latency probe needs it).
+        let from_viewer = tokio::time::timeout(Duration::from_secs(10), host_ctrl_in_rx.recv())
+            .await
+            .expect("viewer's control message never reached the host");
+        assert_eq!(from_viewer, Some(ControlMessage::ProbeMotion { on: true }));
 
         // On connect the host drops frames queued before anyone was watching and
         // asks the capture side for a fresh key frame.

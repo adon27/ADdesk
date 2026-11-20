@@ -44,7 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "loopback-snapshot.png".to_string());
             run_snapshot(&path)
         }
-        "host" => run_host_app(),
+        "host" => run_host_app(false),
+        // A host that also shows the latency probe's square on this screen.
+        "probe-host" => run_host_app(true),
         "view" => {
             let Some(ip_arg) = std::env::args().nth(2) else {
                 eprintln!("usage: addesk-desktop view <host-ip>");
@@ -81,8 +83,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "inject-selftest" => run_inject_selftest(),
         "latency-probe" => {
-            // Measures click-to-picture latency and frame rate against a host.
-            // Run the host on the same PC (see run_latency_probe).
+            // Measures click-to-picture latency and frame rate against a host
+            // running `probe-host` (on this PC or another; see run_latency_probe).
+            // Without an IP it uses this PC's own address.
             let ip_arg = std::env::args().nth(2).unwrap_or_else(|| local_ipv4().to_string());
             let ip: std::net::IpAddr = match ip_arg.parse() {
                 Ok(ip) => ip,
@@ -103,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => {
             eprintln!(
-                "unknown mode `{other}`. try: loopback | host | view <ip> | snapshot [path] | info"
+                "unknown mode `{other}`. try: host | view <ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ip> [path] | inject-selftest | info"
             );
             std::process::exit(2);
         }
@@ -342,10 +345,11 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 // ---------------------------------------------------------------------------
 
 /// Runs the host: captures and encodes the screen, and serves one viewer over
-/// WebRTC. Capture/encode runs on a dedicated thread; the transport runs on a
-/// tokio runtime on this thread.
+/// WebRTC. Capture/encode runs on a dedicated thread. The transport runs on a
+/// tokio runtime on this thread, or, with `probe`, on another thread while this
+/// one shows the latency probe's square ([`run_probe_target`]).
 #[cfg(windows)]
-fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
+fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_capture::DxgiCapturer;
     use addesk_core::proto::ControlMessage;
     use addesk_core::transport::{run_host, HostHandles};
@@ -357,7 +361,11 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = capturer.size();
 
     println!("ADdesk host: sharing a {width}x{height} screen");
-    println!("ADdesk host: on the other PC run:  addesk-desktop view {ip}");
+    if probe {
+        println!("ADdesk host: latency probe square shown; on the other PC run:  addesk-desktop latency-probe {ip}");
+    } else {
+        println!("ADdesk host: on the other PC run:  addesk-desktop view {ip}");
+    }
     println!("ADdesk host: waiting for a viewer on {ip}:{SIGNALING_PORT} ...");
 
     // Encoded frames flow capture-thread -> transport; key-frame requests flow
@@ -370,6 +378,9 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
     // Bandwidth estimate flows transport -> capture-thread (latest value only).
     let (estimate_tx, estimate_rx) = tokio::sync::watch::channel(0u32);
+    // Control messages from the viewer (only the latency probe uses them).
+    let (ctrl_in_tx, ctrl_in_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let probe_to_viewer = ctrl_out_tx.clone();
 
     std::thread::Builder::new()
         .name("capture-encode".to_string())
@@ -395,25 +406,47 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
             injector.release_all();
         })?;
 
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async move {
-        let listener =
-            tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT)).await?;
-        run_host(
-            listener,
-            ip,
-            (width, height),
-            HostHandles {
-                video_rx,
-                force_keyframe_tx: force_key_tx,
-                input_tx,
-                control_out_rx: ctrl_out_rx,
-                estimate_tx,
-                max_bitrate_bps: bitrate::PROBE_CEILING,
-            },
-        )
-        .await
-    })?;
+    let transport = move || -> Result<(), String> {
+        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT))
+                .await
+                .map_err(|e| e.to_string())?;
+            run_host(
+                listener,
+                ip,
+                (width, height),
+                HostHandles {
+                    video_rx,
+                    force_keyframe_tx: force_key_tx,
+                    input_tx,
+                    control_out_rx: ctrl_out_rx,
+                    control_in_tx: ctrl_in_tx,
+                    estimate_tx,
+                    max_bitrate_bps: bitrate::PROBE_CEILING,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })
+    };
+
+    if probe {
+        // The window needs this thread; the transport runs beside it, and the
+        // window closes when the session ends.
+        std::thread::Builder::new().name("host-transport".to_string()).spawn(move || {
+            if let Err(e) = transport() {
+                eprintln!("ADdesk host: {e}");
+            }
+            let _ = slint::invoke_from_event_loop(|| {
+                let _ = slint::quit_event_loop();
+            });
+        })?;
+        run_probe_target(probe_to_viewer, ctrl_in_rx, (width, height))?;
+    } else {
+        drop((probe_to_viewer, ctrl_in_rx));
+        transport()?;
+    }
 
     println!("ADdesk host: session ended");
     Ok(())
@@ -744,6 +777,7 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                     control_tx,
                     input_rx,
                     net_tx,
+                    control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
                 },
             )) {
                 let msg = format!("connection ended: {e}");
@@ -920,6 +954,7 @@ fn run_view_snapshot(
                 control_tx,
                 input_rx,
                 net_tx,
+                control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
             },
         ));
     });
@@ -963,24 +998,97 @@ fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// Measures click-to-picture latency and frame rate (task 6.2 / 6.4).
+/// Where the probe square goes on the host (physical pixels, primary monitor).
+const PROBE_X: i32 = 160;
+const PROBE_Y: i32 = 160;
+
+/// The host side of the latency probe (`addesk-desktop probe-host`): shows the
+/// probe square on this screen and runs it until the session ends.
 ///
-/// Run `addesk-desktop host` on the same PC first. The probe connects as a
-/// viewer, shows a small black square (always on top, at a fixed spot), and
-/// then repeatedly clicks it **through the real input path**: an `InputEvent`
-/// goes over WebRTC to the host, the host injects the click with `SendInput`,
-/// the square flips colour, the host captures and encodes the change, and the
-/// probe decodes the video and watches the square's pixels. Each trial times:
+/// The square is frameless and always on top. It flips black/white when
+/// clicked. It tells the viewer where it is (`ProbeTarget`), reports each click
+/// the moment it arrives (`ProbeClicked`), and grows and animates while the
+/// viewer asks for the motion phase (`ProbeMotion`). Runs on the main thread
+/// (a window needs it); the transport runs on another.
+#[cfg(windows)]
+fn run_probe_target(
+    to_viewer: tokio::sync::mpsc::UnboundedSender<addesk_core::proto::ControlMessage>,
+    mut from_viewer: tokio::sync::mpsc::UnboundedReceiver<addesk_core::proto::ControlMessage>,
+    screen: (u32, u32),
+) -> Result<(), Box<dyn std::error::Error>> {
+    use addesk_core::proto::ControlMessage;
+    use std::time::Duration;
+
+    let ui = ProbeWindow::new()?;
+    ui.window().set_position(slint::PhysicalPosition::new(PROBE_X, PROBE_Y));
+    {
+        let tx = to_viewer.clone();
+        ui.on_clicked_at(move || {
+            let _ = tx.send(ControlMessage::ProbeClicked);
+        });
+    }
+
+    // Once the window is up, tell the viewer where its centre is.
+    {
+        let weak = ui.as_weak();
+        let tx = to_viewer.clone();
+        slint::Timer::single_shot(Duration::from_millis(300), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (p, s) = (ui.window().position(), ui.window().size());
+            let (cx, cy) = (p.x + s.width as i32 / 2, p.y + s.height as i32 / 2);
+            if cx < 0 || cy < 0 || cx as u32 >= screen.0 || cy as u32 >= screen.1 {
+                eprintln!("probe-host: the square at ({cx}, {cy}) is off the captured {}x{} screen", screen.0, screen.1);
+            }
+            println!("probe-host: probe square centre at ({cx}, {cy})");
+            let _ = tx.send(ControlMessage::ProbeTarget {
+                x: cx.max(0) as u32,
+                y: cy.max(0) as u32,
+            });
+        });
+    }
+
+    // Apply the viewer's commands.
+    {
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            while let Some(msg) = from_viewer.blocking_recv() {
+                if let ControlMessage::ProbeMotion { on } = msg {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_big(on);
+                        ui.set_animate(on);
+                    });
+                }
+            }
+        });
+    }
+
+    ui.run()?;
+    Ok(())
+}
+
+/// Measures click-to-picture latency and frame rate (tasks 6.2 / 6.4), on one
+/// PC or across two.
 ///
-/// - input:  click sent  -> click arrives at the square
-/// - video:  click arrives -> the flip is visible in a decoded frame
-/// - total:  click sent  -> flip visible (everything but display scan-out)
+/// Run `addesk-desktop probe-host` on the host PC first: a normal host that
+/// also shows a small square on its own screen. Then run this on the viewer PC
+/// (the same PC works too). This side has no window. It connects as a viewer,
+/// learns where the square is (`ProbeTarget`), and repeatedly clicks it
+/// **through the real input path**: viewer -> WebRTC -> host `SendInput` ->
+/// the square flips colour -> capture -> encode -> WebRTC -> decode here. It
+/// watches the square's pixels in the decoded video. Per trial:
 ///
-/// Then a motion phase enlarges the square and animates it every frame for a
-/// few seconds, and reports the frame rate the viewer actually receives, the
-/// host's encode time and the network round-trip time.
+/// - **total**: click sent -> flip visible in a decoded frame. Exact: both ends
+///   on this PC's clock. (Excludes the viewer's display scan-out.)
+/// - **input** and **video**: the two halves, *estimated*. The host reports
+///   when a click reaches the square (`ProbeClicked`); that report's arrival,
+///   minus half the round-trip time, estimates the input half. The two PCs'
+///   clocks are not compared directly.
 ///
-/// Note: it moves this PC's pointer onto the probe square while it runs.
+/// Then a motion phase: the host enlarges the square and animates it every
+/// frame for a few seconds, and the probe reports the frame rate it receives,
+/// the host's encode time and bitrate, and the round-trip time.
+///
+/// Note: it moves the host PC's pointer onto the square and clicks it.
 #[cfg(windows)]
 fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_codec::{H264Decoder, VideoDecoder};
@@ -992,31 +1100,18 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
     use tokio::sync::mpsc;
 
     const TRIALS: usize = 20;
-    // Where the square goes (physical pixels on the primary monitor).
-    const PROBE_X: i32 = 160;
-    const PROBE_Y: i32 = 160;
-
-    let ui = ProbeWindow::new()?;
-    ui.window().set_position(slint::PhysicalPosition::new(PROBE_X, PROBE_Y));
-
-    // The moment the square last received a click.
-    let clicked: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    {
-        let clicked = clicked.clone();
-        ui.on_clicked_at(move || *clicked.lock().unwrap() = Some(Instant::now()));
-    }
 
     let local_ip = local_ipv4();
     let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let (input_tx, input_rx) = mpsc::unbounded_channel::<InputEvent>();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetStats>();
+    let (to_host_tx, to_host_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
-    // Pixel to watch in the decoded video (set once the window geometry is known).
+    // Pixel to watch in the decoded video (set once the host says where).
     let watch_x = Arc::new(AtomicU32::new(u32::MAX));
     let watch_y = Arc::new(AtomicU32::new(u32::MAX));
-    // Decode thread -> controller: (when the frame was decoded, luma at the
-    // watched pixel, encoded size).
+    // Decode thread -> controller: (when decoded, luma at the pixel, size).
     let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(Instant, f32, usize)>();
     // Set by the controller to save the next decoded frame as a PNG.
     let dump_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1060,232 +1155,235 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
                 control_tx,
                 input_rx,
                 net_tx,
+                control_out_rx: to_host_rx,
             },
         )) {
             eprintln!("probe: connection ended: {e}");
         }
     });
 
-    // Controller: runs the trials off the UI thread, then quits the window.
-    let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        let result = (|| -> Result<String, String> {
-            // 1. Wait for the remote size.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let (rw, rh) = loop {
-                if Instant::now() > deadline {
-                    return Err(format!("no ScreenInfo from {host_ip}:{SIGNALING_PORT} — is `addesk-desktop host` running?"));
+    // Everything the host and the network tell us, folded in as it arrives.
+    #[derive(Default)]
+    struct Heard {
+        screen: Option<(u32, u32)>,
+        target: Option<(u32, u32)>,
+        clicked: Option<Instant>,
+        rtt_ms: Option<f32>,
+        host: Vec<(f32, f32, u32)>,
+        rates: Option<(u32, u32)>,
+        rtts: Vec<f32>,
+    }
+    let mut heard = Heard::default();
+    let mut pump = |heard: &mut Heard| {
+        while let Ok(msg) = control_rx.try_recv() {
+            match msg {
+                ControlMessage::ScreenInfo { width, height } => heard.screen = Some((width, height)),
+                ControlMessage::ProbeTarget { x, y } => heard.target = Some((x, y)),
+                ControlMessage::ProbeClicked => heard.clicked = Some(Instant::now()),
+                ControlMessage::HostStats { fps, encode_ms, kbps, target_kbps, estimate_kbps } => {
+                    heard.host.push((fps, encode_ms, kbps));
+                    heard.rates = Some((target_kbps, estimate_kbps));
                 }
-                match control_rx.try_recv() {
-                    Ok(ControlMessage::ScreenInfo { width, height }) => break (width, height),
-                    Ok(_) => {}
-                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
-                }
-            };
-
-            // 2. Where is the square, in physical pixels?
-            let (geo_tx, geo_rx) = std::sync::mpsc::channel();
-            weak.upgrade_in_event_loop(move |ui| {
-                let p = ui.window().position();
-                let s = ui.window().size();
-                let _ = geo_tx.send((p.x, p.y, s.width as i32, s.height as i32));
-            })
-            .map_err(|e| e.to_string())?;
-            let (px, py, sw, sh) = geo_rx.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
-            let (cx, cy) = (px + sw / 2, py + sh / 2);
-            if cx < 0 || cy < 0 || cx as u32 >= rw || cy as u32 >= rh {
-                return Err(format!("probe square at ({cx}, {cy}) is not on the {rw}x{rh} captured screen"));
+                _ => {}
             }
-            watch_x.store(cx as u32, Ordering::Relaxed);
-            watch_y.store(cy as u32, Ordering::Relaxed);
-            let (fx, fy) = (cx as f32 / rw as f32, cy as f32 / rh as f32);
-
-            // Latest luma of the watched pixel, draining older samples.
-            let latest = |rx: &std::sync::mpsc::Receiver<(Instant, f32, usize)>, wait: Duration| {
-                let mut last = None;
-                let end = Instant::now() + wait;
-                while let Ok(s) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                    last = Some(s);
-                    if Instant::now() >= end {
-                        break;
-                    }
-                }
-                last
-            };
-
-            // 3. Let the video settle (the square appears; the host sends a
-            //    sharp frame after its still delay).
-            let mut state = latest(&seen_rx, Duration::from_millis(1500)).map(|s| s.1).unwrap_or(-1.0);
-            if state < 0.0 {
-                return Err("no video frames showing the probe square".into());
+        }
+        while let Ok(n) = net_rx.try_recv() {
+            if let Some(r) = n.rtt_ms {
+                heard.rtt_ms = Some(r);
+                heard.rtts.push(r);
             }
+        }
+    };
 
-            // 4. Click trials.
-            let click = |tx: &mpsc::UnboundedSender<InputEvent>| {
-                let _ = tx.send(InputEvent::MouseMove { x: fx, y: fy });
-                let _ = tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
-                let _ = tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: false });
-            };
-            let pause_ms: u64 = std::env::var("ADDESK_PROBE_PAUSE_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(250);
-            let mut totals = Vec::new();
-            let mut inputs = Vec::new();
-            let mut videos = Vec::new();
-            let mut misses = 0;
-            for _ in 0..TRIALS {
-                // Drop any old samples so only frames after the click count.
-                while seen_rx.try_recv().is_ok() {}
-                *clicked.lock().unwrap() = None;
-                let want_bright = state < 128.0;
-                let t0 = Instant::now();
-                click(&input_tx);
-                let deadline = t0 + Duration::from_secs(2);
-                let mut hit = None;
-                while let Ok((t, luma, _)) = seen_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let result = (|| -> Result<String, String> {
+        // 1. Wait for the screen size and the square's position.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ((rw, rh), (cx, cy)) = loop {
+            pump(&mut heard);
+            if let (Some(s), Some(t)) = (heard.screen, heard.target) {
+                break (s, t);
+            }
+            if Instant::now() > deadline {
+                return Err(match heard.screen {
+                    None => format!("no connection to {host_ip}:{SIGNALING_PORT} — is `addesk-desktop probe-host` running there?"),
+                    Some(_) => "connected, but the host shows no probe square — run `addesk-desktop probe-host` (not `host`) on the host PC".into(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if cx >= rw || cy >= rh {
+            return Err(format!("probe square at ({cx}, {cy}) is not on the {rw}x{rh} shared screen"));
+        }
+        watch_x.store(cx, Ordering::Relaxed);
+        watch_y.store(cy, Ordering::Relaxed);
+        let (fx, fy) = (cx as f32 / rw as f32, cy as f32 / rh as f32);
+
+        // 2. Let the video settle, and read the square's current colour.
+        let mut state = -1.0f32;
+        let settle = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < settle {
+            if let Ok((_, luma, _)) = seen_rx.recv_timeout(Duration::from_millis(50)) {
+                if luma >= 0.0 {
+                    state = luma;
+                }
+            }
+            pump(&mut heard);
+        }
+        if state < 0.0 {
+            return Err("no video frames showing the probe square".into());
+        }
+
+        // 3. Click trials.
+        let pause_ms: u64 = std::env::var("ADDESK_PROBE_PAUSE_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(250);
+        let mut totals = Vec::new();
+        let mut inputs = Vec::new();
+        let mut videos = Vec::new();
+        let mut misses = 0;
+        for _ in 0..TRIALS {
+            while seen_rx.try_recv().is_ok() {}
+            pump(&mut heard);
+            heard.clicked = None;
+            let want_bright = state < 128.0;
+            let t0 = Instant::now();
+            let _ = input_tx.send(InputEvent::MouseMove { x: fx, y: fy });
+            let _ = input_tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+            let _ = input_tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: false });
+            let deadline = t0 + Duration::from_secs(2);
+            let mut hit = None;
+            while Instant::now() < deadline {
+                pump(&mut heard);
+                if let Ok((t, luma, _)) = seen_rx.recv_timeout(Duration::from_millis(5)) {
                     if (want_bright && luma > 180.0) || (!want_bright && luma >= 0.0 && luma < 75.0) {
                         hit = Some((t, luma));
                         break;
                     }
                 }
-                match hit {
-                    Some((t1, luma)) => {
-                        state = luma;
-                        totals.push(t1 - t0);
-                        if let Some(tc) = *clicked.lock().unwrap() {
-                            inputs.push(tc.saturating_duration_since(t0));
-                            videos.push(t1.saturating_duration_since(tc));
-                        }
+            }
+            match hit {
+                Some((t1, luma)) => {
+                    state = luma;
+                    let total = t1 - t0;
+                    totals.push(total);
+                    // Wait briefly for the host's click report if it is late.
+                    let wait = Instant::now() + Duration::from_millis(200);
+                    while heard.clicked.is_none() && Instant::now() < wait {
+                        pump(&mut heard);
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    None => misses += 1,
+                    if let Some(ack) = heard.clicked {
+                        // The report took about half a round trip to come back.
+                        let half_rtt = Duration::from_secs_f32(heard.rtt_ms.unwrap_or(0.0) / 2000.0);
+                        let input = ack.saturating_duration_since(t0).saturating_sub(half_rtt);
+                        inputs.push(input);
+                        videos.push(total.saturating_sub(input));
+                    }
                 }
-                // Pause, so each trial starts from a still screen, as a real
-                // click on an idle desktop would. ADDESK_PROBE_PAUSE_MS longer
-                // than the host's 400 ms still delay makes every click follow a
-                // sharp frame (the worst case for the pacer queue).
-                std::thread::sleep(Duration::from_millis(pause_ms));
-                while seen_rx.try_recv().is_ok() {}
+                None => misses += 1,
             }
-            if totals.is_empty() {
-                return Err(format!("none of {TRIALS} clicks showed up in the video"));
+            // Pause, so each trial starts from a still screen. Longer than the
+            // host's 400 ms still delay makes every click follow a sharp frame.
+            let pause_end = Instant::now() + Duration::from_millis(pause_ms);
+            while Instant::now() < pause_end {
+                pump(&mut heard);
+                std::thread::sleep(Duration::from_millis(5));
             }
-
-            // 5. Motion phase: a large window animated every frame.
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_big(true);
-                ui.set_animate(true);
-            });
-            std::thread::sleep(Duration::from_millis(1500)); // warm up
             while seen_rx.try_recv().is_ok() {}
-            while control_rx.try_recv().is_ok() {}
-            // Optional proof the motion is really in the video: ask the decode
-            // thread to save the next frame (ADDESK_PROBE_DUMP=<path.png>).
-            if let Some(path) = std::env::var_os("ADDESK_PROBE_DUMP") {
-                *dump_path.lock().unwrap() = Some(path.to_string_lossy().into_owned());
-            }
-            let motion_start = Instant::now();
-            let mut frames = 0u32;
-            let mut bytes = 0u64;
-            let mut host = Vec::new();
-            let mut rtt = Vec::new();
-            let mut rates: Option<(u32, u32)> = None;
-            while motion_start.elapsed() < Duration::from_secs(5) {
-                if let Ok((_, _, n)) = seen_rx.recv_timeout(Duration::from_millis(50)) {
-                    frames += 1;
-                    bytes += n as u64;
-                }
-                while let Ok(m) = control_rx.try_recv() {
-                    if let ControlMessage::HostStats {
-                        fps,
-                        encode_ms,
-                        kbps,
-                        target_kbps,
-                        estimate_kbps,
-                    } = m
-                    {
-                        host.push((fps, encode_ms, kbps));
-                        rates = Some((target_kbps, estimate_kbps));
-                    }
-                }
-                while let Ok(n) = net_rx.try_recv() {
-                    if let Some(r) = n.rtt_ms {
-                        rtt.push(r);
-                    }
-                }
-            }
-            let secs = motion_start.elapsed().as_secs_f64();
-            let _ = weak.upgrade_in_event_loop(|ui| ui.set_animate(false));
-
-            // 6. Report.
-            let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
-            let summary = |name: &str, v: &mut Vec<Duration>| -> String {
-                if v.is_empty() {
-                    return format!("{name:<7} n/a");
-                }
-                v.sort();
-                let p = |q: f64| ms(&v[((v.len() - 1) as f64 * q).round() as usize]);
-                format!(
-                    "{name:<7} median {:6.1} ms   p90 {:6.1} ms   min {:6.1} ms   max {:6.1} ms",
-                    p(0.5),
-                    p(0.9),
-                    ms(&v[0]),
-                    ms(&v[v.len() - 1])
-                )
-            };
-            let host_line = if host.is_empty() {
-                "host    n/a".to_string()
-            } else {
-                let n = host.len() as f32;
-                let fps = host.iter().map(|h| h.0).sum::<f32>() / n;
-                let enc = host.iter().map(|h| h.1).sum::<f32>() / n;
-                let kbps = host.iter().map(|h| h.2 as f32).sum::<f32>() / n;
-                format!("host    {fps:.1} fps encoded   encode {enc:.1} ms/frame   {:.1} Mbps", kbps / 1000.0)
-            };
-            let rtt_line = if rtt.is_empty() {
-                "network RTT n/a".to_string()
-            } else {
-                rtt.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                format!("network RTT median {:.2} ms", rtt[rtt.len() / 2])
-            };
-            let rate_line = match rates {
-                Some((t, e)) => format!(
-                    "bitrate encoder target {:.1} Mbps, estimate {:.1} Mbps (at the end)",
-                    t as f64 / 1000.0,
-                    e as f64 / 1000.0
-                ),
-                None => "bitrate n/a".to_string(),
-            };
-            Ok(format!(
-                "screen  {rw}x{rh}, probe square at ({cx}, {cy}), {pause_ms} ms between clicks\n\
-                 clicks  {} of {TRIALS} seen ({misses} missed)\n\
-                 {}\n{}\n{}\n\
-                 motion  1280x720 animated region for {secs:.1} s:\n\
-                 viewer  {:.1} fps received   {:.1} Mbps\n\
-                 {host_line}\n{rate_line}\n{rtt_line}",
-                totals.len(),
-                summary("total", &mut totals),
-                summary("input", &mut inputs),
-                summary("video", &mut videos),
-                frames as f64 / secs,
-                bytes as f64 * 8.0 / 1_000_000.0 / secs,
-            ))
-        })();
-        match result {
-            Ok(report) => {
-                for line in report.lines() {
-                    println!("latency-probe: {line}");
-                }
-            }
-            Err(e) => eprintln!("latency-probe: FAILED: {e}"),
         }
-        let _ = slint::invoke_from_event_loop(|| {
-            let _ = slint::quit_event_loop();
-        });
-    });
+        if totals.is_empty() {
+            return Err(format!("none of {TRIALS} clicks showed up in the video"));
+        }
 
-    ui.run()?;
-    Ok(())
+        // 4. Motion phase: the host animates a large window every frame.
+        let _ = to_host_tx.send(ControlMessage::ProbeMotion { on: true });
+        std::thread::sleep(Duration::from_millis(1500)); // warm up
+        while seen_rx.try_recv().is_ok() {}
+        pump(&mut heard);
+        heard.host.clear();
+        heard.rtts.clear();
+        if let Some(path) = std::env::var_os("ADDESK_PROBE_DUMP") {
+            *dump_path.lock().unwrap() = Some(path.to_string_lossy().into_owned());
+        }
+        let motion_start = Instant::now();
+        let (mut frames, mut bytes) = (0u32, 0u64);
+        while motion_start.elapsed() < Duration::from_secs(5) {
+            if let Ok((_, _, n)) = seen_rx.recv_timeout(Duration::from_millis(50)) {
+                frames += 1;
+                bytes += n as u64;
+            }
+            pump(&mut heard);
+        }
+        let secs = motion_start.elapsed().as_secs_f64();
+        let _ = to_host_tx.send(ControlMessage::ProbeMotion { on: false });
+        std::thread::sleep(Duration::from_millis(200)); // let the stop go out
+
+        // 5. Report.
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        let summary = |name: &str, v: &mut Vec<Duration>| -> String {
+            if v.is_empty() {
+                return format!("{name:<7} n/a");
+            }
+            v.sort();
+            let p = |q: f64| ms(&v[((v.len() - 1) as f64 * q).round() as usize]);
+            format!(
+                "{name:<7} median {:6.1} ms   p90 {:6.1} ms   min {:6.1} ms   max {:6.1} ms",
+                p(0.5),
+                p(0.9),
+                ms(&v[0]),
+                ms(&v[v.len() - 1])
+            )
+        };
+        let host_line = if heard.host.is_empty() {
+            "host    n/a".to_string()
+        } else {
+            let n = heard.host.len() as f32;
+            let fps = heard.host.iter().map(|h| h.0).sum::<f32>() / n;
+            let enc = heard.host.iter().map(|h| h.1).sum::<f32>() / n;
+            let kbps = heard.host.iter().map(|h| h.2 as f32).sum::<f32>() / n;
+            format!("host    {fps:.1} fps encoded   encode {enc:.1} ms/frame   {:.1} Mbps", kbps / 1000.0)
+        };
+        let rate_line = match heard.rates {
+            Some((t, e)) => format!(
+                "bitrate encoder target {:.1} Mbps, estimate {:.1} Mbps (at the end)",
+                t as f64 / 1000.0,
+                e as f64 / 1000.0
+            ),
+            None => "bitrate n/a".to_string(),
+        };
+        let rtt_line = if heard.rtts.is_empty() {
+            "network RTT n/a".to_string()
+        } else {
+            heard.rtts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            format!("network RTT median {:.2} ms", heard.rtts[heard.rtts.len() / 2])
+        };
+        Ok(format!(
+            "host    {host_ip}, screen {rw}x{rh}, probe square at ({cx}, {cy}), {pause_ms} ms between clicks\n\
+             clicks  {} of {TRIALS} seen ({misses} missed)\n\
+             {}\n{}\n{}\n\
+             (input/video are estimates: host click report minus half the round trip)\n\
+             motion  1280x720 animated region for {secs:.1} s:\n\
+             viewer  {:.1} fps received   {:.1} Mbps\n\
+             {host_line}\n{rate_line}\n{rtt_line}",
+            totals.len(),
+            summary("total", &mut totals),
+            summary("input", &mut inputs),
+            summary("video", &mut videos),
+            frames as f64 / secs,
+            bytes as f64 * 8.0 / 1_000_000.0 / secs,
+        ))
+    })();
+
+    match result {
+        Ok(report) => {
+            for line in report.lines() {
+                println!("latency-probe: {line}");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("latency-probe: FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Average luma of a 5x5 patch centred on (x, y) in a BGRA frame.
@@ -1333,7 +1431,7 @@ fn run_snapshot(_path: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(windows))]
-fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
+fn run_host_app(_probe: bool) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("host needs the Windows DXGI capturer; not available on this platform yet");
     std::process::exit(1);
 }

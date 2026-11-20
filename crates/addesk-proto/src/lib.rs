@@ -10,7 +10,8 @@ pub mod input;
 
 /// Version of the session protocol. Both ends must agree on it.
 /// 2: input events travel as sequenced `InputPacket`s on two channels.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// 3: latency-probe messages; the viewer can send control messages too.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,6 +56,17 @@ pub enum ControlMessage {
         target_kbps: u32,
         estimate_kbps: u32,
     },
+    /// Latency probe, host -> viewer: the probe square's centre, in pixels of
+    /// the host screen (the same pixels as the video). The viewer clicks there
+    /// and watches that pixel for the square changing colour.
+    ProbeTarget { x: u32, y: u32 },
+    /// Latency probe, host -> viewer: a click just reached the probe square.
+    /// The viewer uses its arrival time (minus half the round trip) to estimate
+    /// the input half of the delay, as the two PCs' clocks are not comparable.
+    ProbeClicked,
+    /// Latency probe, viewer -> host: start or stop the motion phase (the
+    /// square grows and animates every frame).
+    ProbeMotion { on: bool },
 }
 
 /// Encoding and decoding of protocol messages for the data channels.
@@ -84,7 +96,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 2 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 3 });
     }
 
     #[test]
@@ -99,6 +111,9 @@ mod tests {
             },
             ControlMessage::RequestKeyFrame,
             ControlMessage::Bye,
+            ControlMessage::ProbeTarget { x: 280, y: 280 },
+            ControlMessage::ProbeClicked,
+            ControlMessage::ProbeMotion { on: true },
             ControlMessage::HostStats {
                 fps: 29.5,
                 encode_ms: 21.25,
