@@ -1,5 +1,7 @@
 //! Session logic: connection state, transport and authentication.
 
+pub mod transport;
+
 pub use addesk_proto as proto;
 
 /// Which end of a session this process is.

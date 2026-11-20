@@ -7,3 +7,11 @@ publish.workspace = true
 
 [dependencies]
 addesk-proto.workspace = true
+str0m = "0.25"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+addesk-capture.workspace = true
+addesk-codec.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros", "test-util"] }

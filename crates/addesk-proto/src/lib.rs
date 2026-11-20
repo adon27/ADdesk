@@ -1,12 +1,16 @@
 //! Message types shared by the controlling side (viewer) and the controlled side (host).
 //!
-//! These are plain Rust types for now. The wire encoding is chosen in phase 1.
+//! The wire encoding is [`postcard`]: a compact, `no_std`-friendly binary format
+//! with a stable layout, used for both the control channel and the input channel.
+//! Video does not go through here — it rides an RTP H.264 track.
+
+use serde::{Deserialize, Serialize};
 
 /// Version of the session protocol. Both ends must agree on it.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// A mouse button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MouseButton {
     Left,
     Right,
@@ -14,7 +18,7 @@ pub enum MouseButton {
 }
 
 /// An input event sent from the viewer to the host.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     /// Pointer position as a fraction of the host screen, 0.0 to 1.0 on each axis.
     /// Fractions keep the event valid when the viewer scales the picture.
@@ -28,7 +32,7 @@ pub enum InputEvent {
 }
 
 /// Messages on the reliable control channel.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello { protocol_version: u16 },
     /// The host announces the size of the screen it is sending.
@@ -36,6 +40,24 @@ pub enum ControlMessage {
     /// The viewer asks for a full picture, for example after packet loss.
     RequestKeyFrame,
     Bye,
+}
+
+/// Encoding and decoding of protocol messages for the data channels.
+pub mod wire {
+    use serde::{de::DeserializeOwned, Serialize};
+
+    /// A wire encode or decode error.
+    pub type Error = postcard::Error;
+
+    /// Encodes a message to its postcard bytes.
+    pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, Error> {
+        postcard::to_allocvec(msg)
+    }
+
+    /// Decodes a message from postcard bytes.
+    pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+        postcard::from_bytes(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -48,5 +70,59 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
         };
         assert_eq!(hello, ControlMessage::Hello { protocol_version: 1 });
+    }
+
+    #[test]
+    fn control_messages_round_trip() {
+        let cases = [
+            ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            },
+            ControlMessage::ScreenInfo {
+                width: 2560,
+                height: 1440,
+            },
+            ControlMessage::RequestKeyFrame,
+            ControlMessage::Bye,
+        ];
+        for msg in cases {
+            let bytes = wire::encode(&msg).expect("encode");
+            let back: ControlMessage = wire::decode(&bytes).expect("decode");
+            assert_eq!(msg, back, "round trip changed the message");
+        }
+    }
+
+    #[test]
+    fn input_events_round_trip() {
+        let cases = [
+            InputEvent::MouseMove { x: 0.0, y: 1.0 },
+            InputEvent::MouseMove { x: 0.333, y: 0.5 },
+            InputEvent::MouseButton {
+                button: MouseButton::Right,
+                pressed: true,
+            },
+            InputEvent::MouseWheel { dx: -2, dy: 3 },
+            InputEvent::Key {
+                hid_usage: 0x04, // 'a'
+                pressed: false,
+            },
+        ];
+        for event in cases {
+            let bytes = wire::encode(&event).expect("encode");
+            let back: InputEvent = wire::decode(&bytes).expect("decode");
+            assert_eq!(event, back, "round trip changed the event");
+        }
+    }
+
+    #[test]
+    fn decode_rejects_truncated_input() {
+        let bytes = wire::encode(&ControlMessage::ScreenInfo {
+            width: 1920,
+            height: 1080,
+        })
+        .unwrap();
+        // Dropping the last byte must not silently decode to something valid.
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(wire::decode::<ControlMessage>(truncated).is_err());
     }
 }
