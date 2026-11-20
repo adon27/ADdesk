@@ -140,6 +140,7 @@ version = "0.0.1"
 dependencies = [
  "addesk-capture",
  "openh264",
+ "openh264-sys2",
 ]
 
 [[package]]

@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 addesk-capture.workspace = true
 openh264 = "0.6"
+# Same version openh264 uses; only for the runtime SetOption constants it does
+# not re-export (bitrate changes).
+openh264-sys2 = "0.6"

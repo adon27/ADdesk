@@ -75,6 +75,35 @@ impl H264Encoder {
         let inner = Encoder::with_api_config(OpenH264API::from_source(), config)?;
         Ok(Self { inner })
     }
+
+    /// Changes the target bitrate (bits per second) from the next frame on.
+    ///
+    /// Used to send one sharp frame when the screen goes still, and later to
+    /// follow the network's bandwidth estimate. Has no effect before the first
+    /// frame is encoded (the encoder initializes on its first frame).
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CodecError> {
+        use openh264_sys2::{TagBitrateInfo, ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL};
+        let mut info = TagBitrateInfo {
+            iLayer: SPATIAL_LAYER_ALL,
+            iBitrate: bitrate_bps.min(i32::MAX as u32) as i32,
+        };
+        // SAFETY: SetOption(ENCODER_OPTION_BITRATE) reads one TagBitrateInfo.
+        let rc = unsafe {
+            self.inner
+                .raw_api()
+                .set_option(ENCODER_OPTION_BITRATE, (&mut info as *mut TagBitrateInfo).cast())
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(CodecError::OpenH264(openh264::Error::msg("SetOption(BITRATE) failed")))
+        }
+    }
+
+    /// Asks for the next encoded frame to be a key frame.
+    pub fn force_key_frame(&mut self) {
+        self.inner.force_intra_frame();
+    }
 }
 
 impl VideoEncoder for H264Encoder {
@@ -196,5 +225,103 @@ mod tests {
         assert_eq!(out.height, 64);
         let mad = mean_abs_diff(&frame, &out);
         assert!(mad < 15.0, "round-trip mean abs diff too high: {mad:.1}");
+    }
+
+    /// A frame with fine, text-like detail: hard for a low-bitrate first pass.
+    fn detailed_frame(w: u32, h: u32) -> Frame {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        let mut seed = 12345u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let o = ((y * w + x) * 4) as usize;
+                // Thin dark strokes on a light background, like text.
+                let ink = (x % 7 == 0 || y % 9 == 0) && (seed >> 16) % 3 != 0;
+                // Grey (R=G=B), so 4:2:0 chroma subsampling loses nothing and
+                // the error measures the encoder, not the colour format.
+                let v = if ink { 20 } else { 230 };
+                data[o] = v;
+                data[o + 1] = v;
+                data[o + 2] = v;
+                data[o + 3] = 255;
+            }
+        }
+        Frame { width: w, height: h, stride: w * 4, data }
+    }
+
+    /// Encodes `frame` once with the given settings and returns the decoded
+    /// error (mean abs diff) of the last decodable frame.
+    fn passes(enc: &mut H264Encoder, dec: &mut H264Decoder, frame: &Frame, n: usize, key_first: bool) -> f64 {
+        let mut last = f64::NAN;
+        for i in 0..n {
+            let e = enc.encode(frame, key_first && i == 0).expect("encode");
+            if let Some(out) = dec.decode(&e.data).expect("decode") {
+                last = mean_abs_diff(frame, &out);
+            }
+        }
+        last
+    }
+
+    /// Finding (task 6.3): just re-encoding an unchanged picture barely
+    /// sharpens it — OpenH264 mostly codes skip blocks. Kept as a record of why
+    /// the host does not rely on it.
+    #[test]
+    fn re_encoding_a_still_frame_barely_sharpens_it() {
+        let frame = detailed_frame(320, 240);
+        let mut enc = H264Encoder::new(150_000, 30.0).expect("encoder");
+        let mut dec = H264Decoder::new().expect("decoder");
+        let first = passes(&mut enc, &mut dec, &frame, 1, true);
+        let after = passes(&mut enc, &mut dec, &frame, 7, false);
+        assert!(after <= first, "re-encoding made it worse: {first:.2} -> {after:.2}");
+        assert!(after > first * 0.8, "re-encoding now sharpens a lot ({first:.2} -> {after:.2}); revisit the host's still-frame logic");
+    }
+
+    /// Exploration helper (ignored): prints the first-key-frame error for fresh
+    /// encoders at several bitrates, and for a boosted one. Run with
+    /// `cargo test -p addesk-codec --release -- --ignored --nocapture explore`.
+    #[test]
+    #[ignore]
+    fn explore_bitrate_vs_quality() {
+        let frame = detailed_frame(320, 240);
+        for bps in [150_000u32, 600_000, 1_200_000, 5_000_000, 20_000_000] {
+            let mut enc = H264Encoder::new(bps, 30.0).unwrap();
+            let mut dec = H264Decoder::new().unwrap();
+            let one = passes(&mut enc, &mut dec, &frame, 1, true);
+            println!("fresh {bps:>9} bps: first key frame mad {one:.2}");
+        }
+        for boost in [8u32, 30, 130] {
+            let mut enc = H264Encoder::new(150_000, 30.0).unwrap();
+            let mut dec = H264Decoder::new().unwrap();
+            let first = passes(&mut enc, &mut dec, &frame, 1, true);
+            enc.set_bitrate(150_000 * boost).unwrap();
+            enc.force_key_frame();
+            let k1 = passes(&mut enc, &mut dec, &frame, 1, false);
+            enc.force_key_frame();
+            let k2 = passes(&mut enc, &mut dec, &frame, 1, false);
+            println!("boost x{boost:>3}: first {first:.2} -> key1 {k1:.2} -> key2 {k2:.2}");
+        }
+    }
+
+    /// What the host does instead when the screen goes still: raise the bitrate
+    /// a lot for one key frame, then drop it back. That frame is much sharper.
+    /// (Rate control reacts slowly to a runtime change: an 8x boost only gave
+    /// 6.93 -> 5.59 here, while 30x reaches the encoder's best, ~2.67, the same
+    /// as a fresh encoder at a high rate. See `explore_bitrate_vs_quality`.)
+    #[test]
+    fn a_high_bitrate_key_frame_sharpens_a_still_frame() {
+        let frame = detailed_frame(320, 240);
+        let mut enc = H264Encoder::new(150_000, 30.0).expect("encoder");
+        let mut dec = H264Decoder::new().expect("decoder");
+        let first = passes(&mut enc, &mut dec, &frame, 1, true);
+
+        enc.set_bitrate(150_000 * 30).expect("raise bitrate");
+        enc.force_key_frame();
+        let sharp = passes(&mut enc, &mut dec, &frame, 1, false);
+        enc.set_bitrate(150_000).expect("restore bitrate");
+
+        assert!(
+            sharp < first * 0.6,
+            "high-bitrate key frame did not sharpen: first mad {first:.2}, sharp mad {sharp:.2}"
+        );
     }
 }

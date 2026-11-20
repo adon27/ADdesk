@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 use crate::{CaptureError, Frame, ScreenCapturer};
@@ -68,6 +68,12 @@ impl DxgiCapturer {
                 frame_held: false,
             })
         }
+    }
+
+    /// The size of the captured screen in pixels, without waiting for a frame.
+    pub fn size(&self) -> (u32, u32) {
+        let desc: DXGI_OUTDUPL_DESC = unsafe { self.duplication.GetDesc() };
+        (desc.ModeDesc.Width, desc.ModeDesc.Height)
     }
 
     unsafe fn create_duplication(
@@ -152,6 +158,14 @@ impl ScreenCapturer for DxgiCapturer {
                     _ => CaptureError::Other(format!("AcquireNextFrame: {e}")),
                 })?;
             self.frame_held = true;
+
+            // LastPresentTime == 0 means only the mouse pointer changed: the
+            // desktop image is the same as last time. Report "no new frame" so
+            // callers don't copy and re-encode an identical picture.
+            if info.LastPresentTime == 0 {
+                self.release();
+                return Err(CaptureError::Timeout);
+            }
 
             let resource = resource.ok_or_else(|| {
                 CaptureError::Other("AcquireNextFrame returned no resource".into())
