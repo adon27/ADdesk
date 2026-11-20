@@ -6,8 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod input;
+
 /// Version of the session protocol. Both ends must agree on it.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// 2: input events travel as sequenced `InputPacket`s on two channels.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,7 +84,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 1 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 2 });
     }
 
     #[test]
