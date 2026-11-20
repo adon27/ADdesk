@@ -128,9 +128,94 @@ pub fn hid_to_scancode(hid: u16) -> Option<Scancode> {
     })
 }
 
+/// Maps a typed character to the HID usage of the physical key that produces it
+/// on a US layout. Shifted symbols map to the same key as their unshifted form
+/// (`!` -> the `1` key): Shift arrives as its own key event, so the host gets
+/// Shift + that key. Control characters 0x01..=0x1A (what some platforms report
+/// for Ctrl+A..Ctrl+Z) map back to their letter.
+pub fn char_to_hid(c: char) -> Option<u16> {
+    let hid = match c {
+        // Real control keys first: they sit inside the Ctrl+letter range below.
+        '\n' | '\r' => 0x28,
+        '\u{08}' => 0x2A,
+        '\t' => 0x2B,
+        'a'..='z' => 0x04 + (c as u16 - 'a' as u16),
+        'A'..='Z' => 0x04 + (c as u16 - 'A' as u16),
+        '\u{01}'..='\u{1A}' => 0x04 + (c as u16 - 1),
+        '1'..='9' => 0x1E + (c as u16 - '1' as u16),
+        '0' => 0x27,
+        '!' => 0x1E,
+        '@' => 0x1F,
+        '#' => 0x20,
+        '$' => 0x21,
+        '%' => 0x22,
+        '^' => 0x23,
+        '&' => 0x24,
+        '*' => 0x25,
+        '(' => 0x26,
+        ')' => 0x27,
+        '\u{1b}' => 0x29,
+        ' ' => 0x2C,
+        '-' | '_' => 0x2D,
+        '=' | '+' => 0x2E,
+        '[' | '{' => 0x2F,
+        ']' | '}' => 0x30,
+        '\\' | '|' => 0x31,
+        ';' | ':' => 0x33,
+        '\'' | '"' => 0x34,
+        '`' | '~' => 0x35,
+        ',' | '<' => 0x36,
+        '.' | '>' => 0x37,
+        '/' | '?' => 0x38,
+        '\u{7f}' => 0x4C,
+        _ => return None,
+    };
+    Some(hid)
+}
+
+/// Maps the text of a key event (normally one character) to a HID usage.
+pub fn text_to_hid(text: &str) -> Option<u16> {
+    let mut chars = text.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None; // multi-character text is not a single physical key
+    }
+    char_to_hid(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_map_to_physical_keys() {
+        assert_eq!(char_to_hid('a'), Some(0x04));
+        assert_eq!(char_to_hid('H'), Some(0x0B)); // same key as 'h'
+        assert_eq!(char_to_hid('z'), Some(0x1D));
+        assert_eq!(char_to_hid('1'), Some(0x1E));
+        assert_eq!(char_to_hid('!'), Some(0x1E)); // shifted 1
+        assert_eq!(char_to_hid('0'), Some(0x27));
+        assert_eq!(char_to_hid(' '), Some(0x2C));
+        assert_eq!(char_to_hid('?'), Some(0x38));
+        assert_eq!(char_to_hid('\u{01}'), Some(0x04)); // Ctrl+A
+        assert_eq!(char_to_hid('\u{1A}'), Some(0x1D)); // Ctrl+Z
+        assert_eq!(char_to_hid('\n'), Some(0x28)); // Enter, not Ctrl+J
+        assert_eq!(char_to_hid('\t'), Some(0x2B)); // Tab, not Ctrl+I
+        assert_eq!(char_to_hid('\u{08}'), Some(0x2A)); // Backspace, not Ctrl+H
+        assert_eq!(text_to_hid("q"), Some(0x14));
+        assert_eq!(text_to_hid("ab"), None);
+        assert_eq!(text_to_hid(""), None);
+        assert_eq!(char_to_hid('é'), None);
+    }
+
+    #[test]
+    fn every_mapped_character_has_a_scan_code() {
+        for c in (0u8..=127).map(char::from) {
+            if let Some(hid) = char_to_hid(c) {
+                assert!(hid_to_scancode(hid).is_some(), "{c:?} -> hid {hid:#x} has no scan code");
+            }
+        }
+    }
 
     #[test]
     fn known_keys_map_as_expected() {

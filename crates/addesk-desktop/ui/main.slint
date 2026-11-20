@@ -1,39 +1,136 @@
-// ADdesk loopback window. Shows one decoded frame scaled to fit, with a small
-// pipeline-statistics overlay. Driven from Rust via the `frame` and `stats`
-// properties.
+// ADdesk window. Shows one decoded frame scaled to fit, with a small statistics
+// overlay. In viewer mode it also captures mouse and keyboard and hands them to
+// Rust, which sends them to the host. Driven from Rust via the properties below.
 
 export component MainWindow inherits Window {
-    title: "ADdesk — local loopback";
+    in property <string> window-title: "ADdesk";
+    title: root.window-title;
     preferred-width: 1280px;
     preferred-height: 720px;
     background: #0b0d12;
+    forward-focus: keys;
 
     in property <image> frame;
     in property <string> stats: "starting…";
 
-    // The picture, scaled to fit the window with the aspect ratio kept.
-    Image {
+    // Size of the remote screen, from ScreenInfo. 0 until known.
+    in property <int> remote-width: 0;
+    in property <int> remote-height: 0;
+
+    // Pointer position as a fraction of the picture (0..1), not of the window.
+    callback mouse-moved(float, float);
+    // x, y fraction; button 0 = left, 1 = right, 2 = middle; pressed.
+    callback mouse-button(float, float, int, bool);
+    // Wheel notches: dx, dy (positive dy scrolls up).
+    callback mouse-wheel(int, int);
+    // A named key already mapped to its HID usage code.
+    callback special-key(int, bool);
+    // Any other key, as the text Slint reports; Rust maps it to a HID code.
+    callback text-key(string, bool);
+
+    // Where the picture sits inside the area (image-fit: contain letterboxes it).
+    property <float> area-w: area.width / 1px;
+    property <float> area-h: area.height / 1px;
+    property <float> rw: root.remote-width > 0 ? root.remote-width : root.area-w;
+    property <float> rh: root.remote-height > 0 ? root.remote-height : root.area-h;
+    property <float> fit: min(root.area-w / max(root.rw, 1), root.area-h / max(root.rh, 1));
+    property <float> disp-w: max(root.rw * root.fit, 1);
+    property <float> disp-h: max(root.rh * root.fit, 1);
+    property <float> frac-x: clamp((area.mouse-x / 1px - (root.area-w - root.disp-w) / 2) / root.disp-w, 0, 1);
+    property <float> frac-y: clamp((area.mouse-y / 1px - (root.area-h - root.disp-h) / 2) / root.disp-h, 0, 1);
+
+    keys := FocusScope {
         width: 100%;
         height: 100%;
-        source: root.frame;
-        image-fit: contain;
+
+        key-pressed(event) => {
+            root.route-key(event.text, true);
+            accept
+        }
+        key-released(event) => {
+            root.route-key(event.text, false);
+            accept
+        }
+
+        // The picture, scaled to fit the window with the aspect ratio kept.
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.frame;
+            image-fit: contain;
+        }
+
+        // A small stats overlay in the top-left corner.
+        Rectangle {
+            x: 10px;
+            y: 10px;
+            width: label.preferred-width + 20px;
+            height: label.preferred-height + 12px;
+            background: #000000cc;
+            border-radius: 6px;
+            label := Text {
+                x: 10px;
+                y: 6px;
+                text: root.stats;
+                color: #6ea8ff;
+                font-size: 13px;
+                font-family: "Consolas";
+            }
+        }
+
+        // Covers the whole window, on top, to catch the mouse.
+        area := TouchArea {
+            width: 100%;
+            height: 100%;
+            moved => {
+                root.mouse-moved(root.frac-x, root.frac-y);
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.up) {
+                    root.mouse-button(
+                        root.frac-x,
+                        root.frac-y,
+                        event.button == PointerEventButton.left ? 0
+                            : event.button == PointerEventButton.right ? 1 : 2,
+                        event.kind == PointerEventKind.down);
+                }
+                // Keep keyboard focus on the window after a click.
+                keys.focus();
+            }
+            scroll-event(event) => {
+                // One notch is roughly 120 logical pixels on Windows; keep the sign.
+                root.mouse-wheel(
+                    event.delta-x > 0px ? 1 : event.delta-x < 0px ? -1 : 0,
+                    event.delta-y > 0px ? 1 : event.delta-y < 0px ? -1 : 0);
+                accept
+            }
+        }
     }
 
-    // A small stats overlay in the top-left corner.
-    Rectangle {
-        x: 10px;
-        y: 10px;
-        width: label.preferred-width + 20px;
-        height: label.preferred-height + 12px;
-        background: #000000cc;
-        border-radius: 6px;
-        label := Text {
-            x: 10px;
-            y: 6px;
-            text: root.stats;
-            color: #6ea8ff;
-            font-size: 13px;
-            font-family: "Consolas";
-        }
+    // Named keys go out as HID usage codes; everything else as text.
+    function route-key(text: string, pressed: bool) {
+        if (text == Key.Shift) { root.special-key(225, pressed); }        // 0xE1
+        else if (text == Key.ShiftR) { root.special-key(229, pressed); }  // 0xE5
+        else if (text == Key.Control) { root.special-key(224, pressed); } // 0xE0
+        else if (text == Key.ControlR) { root.special-key(228, pressed); } // 0xE4
+        else if (text == Key.Alt) { root.special-key(226, pressed); }     // 0xE2
+        else if (text == Key.AltGr) { root.special-key(230, pressed); }   // 0xE6
+        else if (text == Key.Meta) { root.special-key(227, pressed); }    // 0xE3
+        else if (text == Key.Return) { root.special-key(40, pressed); }   // 0x28
+        else if (text == Key.Escape) { root.special-key(41, pressed); }   // 0x29
+        else if (text == Key.Backspace) { root.special-key(42, pressed); } // 0x2A
+        else if (text == Key.Tab) { root.special-key(43, pressed); }      // 0x2B
+        else if (text == Key.Space) { root.special-key(44, pressed); }    // 0x2C
+        else if (text == Key.Insert) { root.special-key(73, pressed); }   // 0x49
+        else if (text == Key.Home) { root.special-key(74, pressed); }     // 0x4A
+        else if (text == Key.PageUp) { root.special-key(75, pressed); }   // 0x4B
+        else if (text == Key.Delete) { root.special-key(76, pressed); }   // 0x4C
+        else if (text == Key.End) { root.special-key(77, pressed); }      // 0x4D
+        else if (text == Key.PageDown) { root.special-key(78, pressed); } // 0x4E
+        else if (text == Key.RightArrow) { root.special-key(79, pressed); } // 0x4F
+        else if (text == Key.LeftArrow) { root.special-key(80, pressed); } // 0x50
+        else if (text == Key.DownArrow) { root.special-key(81, pressed); } // 0x51
+        else if (text == Key.UpArrow) { root.special-key(82, pressed); }  // 0x52
+        else { root.text-key(text, pressed); }
     }
 }

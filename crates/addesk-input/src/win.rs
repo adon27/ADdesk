@@ -180,6 +180,72 @@ impl InputInjector for WinInjector {
     }
 }
 
+/// Checks that injection reaches the OS without typing anything anywhere:
+///
+/// 1. Moves the pointer to the screen centre through [`WinInjector`] and reads
+///    it back with `GetCursorPos`, then puts the pointer back where it was.
+/// 2. Presses Left Ctrl by scan code, checks `GetAsyncKeyState` sees it down,
+///    releases it, and checks it is up again.
+///
+/// Returns a line per check; `Err` if any check fails.
+pub fn self_test() -> Result<Vec<String>, String> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    let mut report = Vec::new();
+    let mut inj = WinInjector::new();
+
+    // 1. Absolute mouse move.
+    let mut original = POINT::default();
+    unsafe { GetCursorPos(&mut original) }.map_err(|e| format!("GetCursorPos: {e}"))?;
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    inj.inject(InputEvent::MouseMove { x: 0.5, y: 0.5 })
+        .map_err(|e| format!("inject move: {e}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut moved = POINT::default();
+    unsafe { GetCursorPos(&mut moved) }.map_err(|e| format!("GetCursorPos: {e}"))?;
+    let _ = unsafe { SetCursorPos(original.x, original.y) };
+    let (cx, cy) = (sw / 2, sh / 2);
+    let mouse_ok = (moved.x - cx).abs() <= 2 && (moved.y - cy).abs() <= 2;
+    report.push(format!(
+        "mouse: moved to ({}, {}), expected centre ({cx}, {cy}) of {sw}x{sh} — {}",
+        moved.x,
+        moved.y,
+        if mouse_ok { "PASS" } else { "FAIL" }
+    ));
+
+    // 2. Keyboard by scan code (Left Ctrl, HID 0xE0).
+    let down = |inj: &mut WinInjector, pressed| {
+        inj.inject(InputEvent::Key {
+            hid_usage: 0xE0,
+            pressed,
+        })
+    };
+    down(&mut inj, true).map_err(|e| format!("inject ctrl down: {e}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let held = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
+    down(&mut inj, false).map_err(|e| format!("inject ctrl up: {e}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let released = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 == 0;
+    let key_ok = held && released;
+    report.push(format!(
+        "keyboard: Left Ctrl down seen={held}, released={released} — {}",
+        if key_ok { "PASS" } else { "FAIL" }
+    ));
+
+    // Nothing may stay held after the test.
+    inj.release_all();
+
+    if mouse_ok && key_ok {
+        Ok(report)
+    } else {
+        Err(report.join("\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

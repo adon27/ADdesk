@@ -9,6 +9,7 @@ publish.workspace = true
 addesk-core.workspace = true
 addesk-capture.workspace = true
 addesk-codec.workspace = true
+addesk-input.workspace = true
 slint = "1.19"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }

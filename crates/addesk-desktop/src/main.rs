@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "view-snapshot.png".to_string());
             run_view_snapshot(ip, &path)
         }
+        "inject-selftest" => run_inject_selftest(),
         "info" => {
             println!(
                 "ADdesk {} (protocol {})",
@@ -97,6 +98,7 @@ fn local_ipv4() -> std::net::IpAddr {
 #[cfg(windows)]
 fn run_loopback_app() -> Result<(), Box<dyn std::error::Error>> {
     let ui = MainWindow::new()?;
+    ui.set_window_title("ADdesk — local loopback".into());
     let weak = ui.as_weak();
 
     // The pipeline runs off the UI thread and posts finished frames back to it.
@@ -327,6 +329,8 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     // transport -> capture-thread.
     let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(4);
     let (force_key_tx, force_key_rx) = mpsc::unbounded_channel::<()>();
+    // Input events flow transport -> injector thread.
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<addesk_core::proto::InputEvent>();
 
     std::thread::Builder::new()
         .name("capture-encode".to_string())
@@ -334,6 +338,22 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx) {
                 eprintln!("capture/encode stopped: {e}");
             }
+        })?;
+
+    // Injector thread: applies the viewer's mouse and keyboard on this machine.
+    // When the session ends the channel closes, and every key and button still
+    // held is released, so nothing is left stuck down.
+    std::thread::Builder::new()
+        .name("inject".to_string())
+        .spawn(move || {
+            use addesk_input::{InputInjector, WinInjector};
+            let mut injector = WinInjector::new();
+            while let Some(event) = input_rx.blocking_recv() {
+                if let Err(e) = injector.inject(event) {
+                    eprintln!("inject: {e}");
+                }
+            }
+            injector.release_all();
         })?;
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -347,6 +367,7 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
             HostHandles {
                 video_rx,
                 force_keyframe_tx: force_key_tx,
+                input_tx,
             },
         )
         .await
@@ -411,13 +432,53 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
     use addesk_core::transport::{run_viewer, ViewerHandles};
     use tokio::sync::mpsc;
 
+    use addesk_core::proto::{InputEvent, MouseButton};
+    use addesk_input::scancode::text_to_hid;
+
     let ui = MainWindow::new()?;
+    ui.set_window_title(format!("ADdesk — viewing {host_ip}").into());
     ui.set_stats(format!("connecting to {host_ip} ...").into());
     let weak = ui.as_weak();
     let local_ip = local_ipv4();
 
     let (video_tx, video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (input_tx, input_rx) = mpsc::unbounded_channel::<InputEvent>();
+
+    // Window input -> InputEvents for the host. Positions arrive from the UI
+    // already as a fraction of the picture (see ui/main.slint).
+    let tx = input_tx.clone();
+    ui.on_mouse_moved(move |x, y| {
+        let _ = tx.send(InputEvent::MouseMove { x, y });
+    });
+    let tx = input_tx.clone();
+    ui.on_mouse_button(move |x, y, button, pressed| {
+        let button = match button {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            _ => MouseButton::Middle,
+        };
+        // Move first so the click lands where the pointer is.
+        let _ = tx.send(InputEvent::MouseMove { x, y });
+        let _ = tx.send(InputEvent::MouseButton { button, pressed });
+    });
+    let tx = input_tx.clone();
+    ui.on_mouse_wheel(move |dx, dy| {
+        let _ = tx.send(InputEvent::MouseWheel { dx, dy });
+    });
+    let tx = input_tx.clone();
+    ui.on_special_key(move |hid, pressed| {
+        let _ = tx.send(InputEvent::Key {
+            hid_usage: hid as u16,
+            pressed,
+        });
+    });
+    let tx = input_tx;
+    ui.on_text_key(move |text, pressed| {
+        if let Some(hid_usage) = text_to_hid(&text) {
+            let _ = tx.send(InputEvent::Key { hid_usage, pressed });
+        }
+    });
 
     // Decode + display thread.
     std::thread::Builder::new()
@@ -443,6 +504,7 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                 ViewerHandles {
                     video_tx,
                     control_tx,
+                    input_rx,
                 },
             )) {
                 let msg = format!("connection ended: {e}");
@@ -479,6 +541,11 @@ fn decode_display_loop(
         while let Ok(msg) = control_rx.try_recv() {
             if let ControlMessage::ScreenInfo { width, height } = msg {
                 stats = format!("remote {width}x{height}");
+                // The UI needs the remote size to map the pointer onto the picture.
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_remote_width(width as i32);
+                    ui.set_remote_height(height as i32);
+                });
             }
         }
 
@@ -517,6 +584,9 @@ fn run_view_snapshot(
     let local_ip = local_ipv4();
     let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    // No input is sent in snapshot mode, but the sender must stay alive: the
+    // viewer treats a closed input source as "done".
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<(u32, u32)>();
 
     // Decode thread: save the first decodable frame, then signal done.
@@ -562,12 +632,14 @@ fn run_view_snapshot(
             }
         };
         let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
+        let _keep_input_open = input_tx;
         let _ = rt.block_on(run_viewer(
             addr,
             local_ip,
             ViewerHandles {
                 video_tx,
                 control_tx,
+                input_rx,
             },
         ));
     });
@@ -587,6 +659,33 @@ fn run_view_snapshot(
 #[cfg(not(windows))]
 fn run_loopback_app() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("loopback needs the Windows DXGI capturer; not available on this platform yet");
+    std::process::exit(1);
+}
+
+/// Non-destructive check that input injection reaches the OS (see
+/// `addesk_input::win::self_test`): moves and restores the pointer, and taps
+/// Left Ctrl. Types nothing.
+#[cfg(windows)]
+fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
+    match addesk_input::win::self_test() {
+        Ok(lines) => {
+            for l in lines {
+                println!("inject-selftest: {l}");
+            }
+            println!("inject-selftest: PASS");
+            Ok(())
+        }
+        Err(report) => {
+            eprintln!("{report}");
+            eprintln!("inject-selftest: FAIL");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("inject-selftest is Windows-only in phase 1");
     std::process::exit(1);
 }
 

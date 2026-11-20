@@ -161,6 +161,7 @@ dependencies = [
  "addesk-capture",
  "addesk-codec",
  "addesk-core",
+ "addesk-input",
  "image",
  "slint",
  "slint-build",
