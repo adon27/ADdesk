@@ -40,6 +40,14 @@ pub enum ControlMessage {
     /// The viewer asks for a full picture, for example after packet loss.
     RequestKeyFrame,
     Bye,
+    /// The host's own numbers, sent about once a second for the viewer's
+    /// statistics overlay: frames encoded per second, average encode time per
+    /// frame (including colour conversion), and the encoded bitrate.
+    HostStats {
+        fps: f32,
+        encode_ms: f32,
+        kbps: u32,
+    },
 }
 
 /// Encoding and decoding of protocol messages for the data channels.
@@ -84,6 +92,11 @@ mod tests {
             },
             ControlMessage::RequestKeyFrame,
             ControlMessage::Bye,
+            ControlMessage::HostStats {
+                fps: 29.5,
+                encode_ms: 21.25,
+                kbps: 8000,
+            },
         ];
         for msg in cases {
             let bytes = wire::encode(&msg).expect("encode");

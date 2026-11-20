@@ -12,6 +12,9 @@ export component MainWindow inherits Window {
 
     in property <image> frame;
     in property <string> stats: "starting…";
+    // Multi-line statistics, shown when the overlay is expanded (click it).
+    in property <string> stats-detail: "";
+    in-out property <bool> stats-expanded: false;
 
     // Size of the remote screen, from ScreenInfo. 0 until known.
     in property <int> remote-width: 0;
@@ -60,25 +63,8 @@ export component MainWindow inherits Window {
             image-fit: contain;
         }
 
-        // A small stats overlay in the top-left corner.
-        Rectangle {
-            x: 10px;
-            y: 10px;
-            width: label.preferred-width + 20px;
-            height: label.preferred-height + 12px;
-            background: #000000cc;
-            border-radius: 6px;
-            label := Text {
-                x: 10px;
-                y: 6px;
-                text: root.stats;
-                color: #6ea8ff;
-                font-size: 13px;
-                font-family: "Consolas";
-            }
-        }
-
-        // Covers the whole window, on top, to catch the mouse.
+        // Covers the whole window to catch the mouse (the stats pill below sits
+        // on top of it, so clicks on the pill stay local).
         area := TouchArea {
             width: 100%;
             height: 100%;
@@ -103,6 +89,32 @@ export component MainWindow inherits Window {
                     event.delta-x > 0px ? 1 : event.delta-x < 0px ? -1 : 0,
                     event.delta-y > 0px ? 1 : event.delta-y < 0px ? -1 : 0);
                 accept
+            }
+        }
+
+        // The stats overlay in the top-left corner. Clicking it toggles the
+        // detailed view; those clicks are not sent to the host.
+        Rectangle {
+            x: 10px;
+            y: 10px;
+            width: label.preferred-width + 20px;
+            height: label.preferred-height + 12px;
+            background: #000000cc;
+            border-radius: 6px;
+            label := Text {
+                x: 10px;
+                y: 6px;
+                text: root.stats-expanded && root.stats-detail != "" ? root.stats-detail : root.stats;
+                color: #6ea8ff;
+                font-size: 13px;
+                font-family: "Consolas";
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.stats-expanded = !root.stats-expanded;
+                    keys.focus();
+                }
             }
         }
     }
@@ -132,5 +144,57 @@ export component MainWindow inherits Window {
         else if (text == Key.DownArrow) { root.special-key(81, pressed); } // 0x51
         else if (text == Key.UpArrow) { root.special-key(82, pressed); }  // 0x52
         else { root.text-key(text, pressed); }
+    }
+}
+
+// Latency probe (phase 1, task 6.2). A frameless, always-on-top square that
+// flips between black and white when clicked. The probe clicks it through the
+// real input path (viewer -> network -> host injector) and watches for the
+// flip in the video it receives back, so click-to-picture time is measured
+// end to end. `clicked-at` fires the moment the click arrives, which splits the
+// total into the input half and the video half.
+export component ProbeWindow inherits Window {
+    title: "ADdesk latency probe";
+    no-frame: true;
+    always-on-top: true;
+    // Small for the click trials; large for the motion phase. (A fixed size
+    // here would stop Rust from resizing the window.)
+    in property <bool> big: false;
+    width: root.big ? 1280px : 240px;
+    height: root.big ? 720px : 240px;
+
+    in-out property <bool> lit: false;
+    // Motion phase: animate the whole window every frame.
+    in property <bool> animate: false;
+    property <int> phase: 0;
+
+    callback clicked-at();
+
+    background: root.lit ? #ffffff : #000000;
+
+    Timer {
+        interval: 16ms;
+        running: root.animate;
+        triggered => {
+            root.phase = root.phase >= 357 ? 0 : root.phase + 3;
+        }
+    }
+
+    if root.animate: Rectangle {
+        background: @linear-gradient(root.phase * 1deg, #1f6bff 0%, #0b0d12 50%, #6ea8ff 100%);
+        Rectangle {
+            x: (root.phase / 360) * (parent.width - 80px);
+            width: 80px;
+            background: #ffffff;
+        }
+    }
+
+    TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.lit = !root.lit;
+                root.clicked-at();
+            }
+        }
     }
 }

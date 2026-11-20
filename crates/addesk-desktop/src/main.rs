@@ -12,6 +12,8 @@
 // The window is defined in `ui/main.slint` and compiled by `build.rs`.
 slint::include_modules!();
 
+mod stats;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "loopback".to_string());
     match mode.as_str() {
@@ -60,6 +62,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_view_snapshot(ip, &path)
         }
         "inject-selftest" => run_inject_selftest(),
+        "latency-probe" => {
+            // Measures click-to-picture latency and frame rate against a host.
+            // Run the host on the same PC (see run_latency_probe).
+            let ip_arg = std::env::args().nth(2).unwrap_or_else(|| local_ipv4().to_string());
+            let ip: std::net::IpAddr = match ip_arg.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    eprintln!("not a valid IP address: {ip_arg}");
+                    std::process::exit(2);
+                }
+            };
+            run_latency_probe(ip)
+        }
         "info" => {
             println!(
                 "ADdesk {} (protocol {})",
@@ -301,25 +316,15 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// tokio runtime on this thread.
 #[cfg(windows)]
 fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
-    use addesk_capture::{CaptureError, DxgiCapturer, ScreenCapturer};
+    use addesk_capture::DxgiCapturer;
+    use addesk_core::proto::ControlMessage;
     use addesk_core::transport::{run_host, HostHandles};
-    use std::time::Duration;
     use tokio::sync::mpsc;
 
     let ip = local_ipv4();
 
-    // Open the capturer and learn the screen size (the first frame is blank but
-    // its dimensions are correct; it is consumed here, so the capture thread
-    // starts on real frames).
-    let mut capturer = DxgiCapturer::new()?;
-    let (width, height) = loop {
-        match capturer.next_frame(Duration::from_millis(500)) {
-            Ok(f) => break (f.width, f.height),
-            Err(CaptureError::Timeout) => continue,
-            Err(CaptureError::AccessLost) => capturer = DxgiCapturer::new()?,
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let capturer = DxgiCapturer::new()?;
+    let (width, height) = capturer.size();
 
     println!("ADdesk host: sharing a {width}x{height} screen");
     println!("ADdesk host: on the other PC run:  addesk-desktop view {ip}");
@@ -331,11 +336,13 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     let (force_key_tx, force_key_rx) = mpsc::unbounded_channel::<()>();
     // Input events flow transport -> injector thread.
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<addesk_core::proto::InputEvent>();
+    // Host statistics flow capture-thread -> transport -> viewer.
+    let (ctrl_out_tx, ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
 
     std::thread::Builder::new()
         .name("capture-encode".to_string())
         .spawn(move || {
-            if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx) {
+            if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx, ctrl_out_tx) {
                 eprintln!("capture/encode stopped: {e}");
             }
         })?;
@@ -368,6 +375,7 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
                 video_rx,
                 force_keyframe_tx: force_key_tx,
                 input_tx,
+                control_out_rx: ctrl_out_rx,
             },
         )
         .await
@@ -377,21 +385,67 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The host's normal encoder bitrate.
+const BASE_BITRATE: u32 = 12_000_000;
+/// Bitrate for the one sharp frame sent when the screen goes still. Rate
+/// control reacts slowly to a runtime change, so the boost must be large
+/// (~30x) to reach full quality; see the codec tests.
+const SHARP_BITRATE: u32 = 250_000_000;
+/// How long the screen must be unchanged before the sharp frame is sent.
+const SHARPEN_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Captures and encodes frames, sending encoded H.264 to the transport. Blocks
 /// on the bounded channel when the viewer is not yet draining, which naturally
 /// paces capture to the link.
+///
+/// - Pointer-only updates never reach here (the capturer filters them), and a
+///   frame identical to the last one is skipped, so a still screen costs no
+///   encoding.
+/// - After [`SHARPEN_AFTER`] of stillness, the last frame is sent once more as a
+///   high-bitrate key frame, so text sharpens when you stop moving.
+/// - A key-frame request is honoured even on a still screen (re-encoding the
+///   last frame), so a viewer that lost a packet recovers without waiting.
+/// - About once a second, `HostStats` go to the viewer for its overlay.
 #[cfg(windows)]
 fn capture_encode_loop(
     mut capturer: addesk_capture::DxgiCapturer,
     video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut force_key_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    stats_tx: tokio::sync::mpsc::UnboundedSender<addesk_core::proto::ControlMessage>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use addesk_capture::{CaptureError, DxgiCapturer, ScreenCapturer};
+    use addesk_capture::{CaptureError, DxgiCapturer, Frame, ScreenCapturer};
     use addesk_codec::{H264Encoder, VideoEncoder};
-    use std::time::Duration;
+    use addesk_core::proto::ControlMessage;
+    use std::time::{Duration, Instant};
 
-    let mut encoder = H264Encoder::new(12_000_000, 60.0)?;
+    let mut encoder = H264Encoder::new(BASE_BITRATE, 60.0)?;
     let mut need_key = true;
+    let mut last: Option<Frame> = None;
+    let mut last_change = Instant::now();
+    let mut sharpened = true; // nothing to sharpen until the first frame
+
+    // Statistics window.
+    let mut win_start = Instant::now();
+    let mut win_frames = 0u32;
+    let mut win_encode = Duration::ZERO;
+    let mut win_bytes = 0u64;
+
+    // Encodes `frame`, sends it, and records statistics. Returns false once the
+    // transport has gone away (session ended).
+    let send = |encoder: &mut H264Encoder,
+                    frame: &Frame,
+                    key: bool,
+                    frames: &mut u32,
+                    encode_time: &mut Duration,
+                    bytes: &mut u64|
+     -> Result<bool, Box<dyn std::error::Error>> {
+        let t = Instant::now();
+        let encoded = encoder.encode(frame, key)?;
+        *encode_time += t.elapsed();
+        *frames += 1;
+        *bytes += encoded.data.len() as u64;
+        Ok(video_tx.blocking_send(encoded.data).is_ok())
+    };
 
     loop {
         // Honour any pending key-frame requests from the viewer.
@@ -401,20 +455,76 @@ fn capture_encode_loop(
 
         match capturer.next_frame(Duration::from_millis(100)) {
             Ok(frame) => {
-                let encoded = encoder.encode(&frame, need_key)?;
-                need_key = false;
-                // blocking_send waits if the viewer is behind; Err means the
-                // transport dropped the receiver (session ended).
-                if video_tx.blocking_send(encoded.data).is_err() {
-                    break;
+                let unchanged = last
+                    .as_ref()
+                    .is_some_and(|l| l.width == frame.width && l.data == frame.data);
+                if !unchanged || need_key {
+                    let key = need_key;
+                    need_key = false;
+                    if !send(&mut encoder, &frame, key, &mut win_frames, &mut win_encode, &mut win_bytes)? {
+                        break;
+                    }
+                    if !unchanged {
+                        last_change = Instant::now();
+                        sharpened = false;
+                    }
+                    last = Some(frame);
                 }
             }
-            Err(CaptureError::Timeout) => continue, // screen unchanged
+            Err(CaptureError::Timeout) => {
+                if let Some(frame) = last.as_ref() {
+                    if need_key {
+                        // A viewer asked for a key frame while the screen is still.
+                        need_key = false;
+                        if !send(&mut encoder, frame, true, &mut win_frames, &mut win_encode, &mut win_bytes)? {
+                            break;
+                        }
+                    } else if !sharpened && last_change.elapsed() >= SHARPEN_AFTER {
+                        // Still for a moment: send one sharp frame, then go back
+                        // to the normal bitrate.
+                        sharpened = true;
+                        encoder.set_bitrate(SHARP_BITRATE)?;
+                        encoder.force_key_frame();
+                        let (bytes_before, t) = (win_bytes, Instant::now());
+                        let ok = send(&mut encoder, frame, true, &mut win_frames, &mut win_encode, &mut win_bytes)?;
+                        encoder.set_bitrate(BASE_BITRATE)?;
+                        if std::env::var_os("ADDESK_VERBOSE").is_some() {
+                            eprintln!(
+                                "host: sharp frame {} KB in {:.1} ms",
+                                (win_bytes - bytes_before) / 1024,
+                                t.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+            }
             Err(CaptureError::AccessLost) => {
                 capturer = DxgiCapturer::new()?;
                 need_key = true;
+                last = None;
             }
             Err(e) => return Err(e.into()),
+        }
+
+        let elapsed = win_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f64();
+            let _ = stats_tx.send(ControlMessage::HostStats {
+                fps: (win_frames as f64 / secs) as f32,
+                encode_ms: if win_frames > 0 {
+                    (win_encode.as_secs_f64() * 1000.0 / win_frames as f64) as f32
+                } else {
+                    0.0
+                },
+                kbps: (win_bytes as f64 * 8.0 / 1000.0 / secs) as u32,
+            });
+            win_start = Instant::now();
+            win_frames = 0;
+            win_encode = Duration::ZERO;
+            win_bytes = 0;
         }
     }
     Ok(())
@@ -480,10 +590,17 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
         }
     });
 
-    // Decode + display thread.
+    let (net_tx, net_rx) = mpsc::unbounded_channel();
+    let (sample_tx, sample_rx) = std::sync::mpsc::channel();
+
+    // Decode + display thread, and the stats thread that feeds the overlay.
+    let weak_stats = ui.as_weak();
     std::thread::Builder::new()
         .name("decode-display".to_string())
-        .spawn(move || decode_display_loop(video_rx, control_rx, weak))?;
+        .spawn(move || decode_display_loop(video_rx, sample_tx, weak))?;
+    std::thread::Builder::new()
+        .name("stats".to_string())
+        .spawn(move || stats_loop(sample_rx, control_rx, net_rx, weak_stats))?;
 
     // Transport thread (tokio).
     let weak_err = ui.as_weak();
@@ -505,6 +622,7 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                     video_tx,
                     control_tx,
                     input_rx,
+                    net_tx,
                 },
             )) {
                 let msg = format!("connection ended: {e}");
@@ -517,15 +635,23 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Receives encoded frames, decodes them, and posts images to the UI thread.
+/// One decoded frame, reported by the decode thread to the stats thread.
+#[cfg(windows)]
+struct FrameSample {
+    encoded_bytes: usize,
+    decode: std::time::Duration,
+}
+
+/// Receives encoded frames, decodes them, posts images to the UI thread, and
+/// reports each frame to the stats thread.
 #[cfg(windows)]
 fn decode_display_loop(
     mut video_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-    mut control_rx: tokio::sync::mpsc::UnboundedReceiver<addesk_core::proto::ControlMessage>,
+    samples: std::sync::mpsc::Sender<FrameSample>,
     weak: slint::Weak<MainWindow>,
 ) {
     use addesk_codec::{H264Decoder, VideoDecoder};
-    use addesk_core::proto::ControlMessage;
+    use std::time::Instant;
 
     let mut decoder = match H264Decoder::new() {
         Ok(d) => d,
@@ -534,30 +660,18 @@ fn decode_display_loop(
             return;
         }
     };
-    let mut stats = String::from("connected");
 
     while let Some(data) = video_rx.blocking_recv() {
-        // Fold in any control updates (e.g. the remote screen size).
-        while let Ok(msg) = control_rx.try_recv() {
-            if let ControlMessage::ScreenInfo { width, height } = msg {
-                stats = format!("remote {width}x{height}");
-                // The UI needs the remote size to map the pointer onto the picture.
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    ui.set_remote_width(width as i32);
-                    ui.set_remote_height(height as i32);
-                });
-            }
-        }
-
+        let t = Instant::now();
         match decoder.decode(&data) {
             Ok(Some(frame)) => {
                 let buf = bgra_frame_to_rgba_buffer(&frame);
-                let line = stats.clone();
+                let _ = samples.send(FrameSample {
+                    encoded_bytes: data.len(),
+                    decode: t.elapsed(),
+                });
                 if weak
-                    .upgrade_in_event_loop(move |ui| {
-                        ui.set_frame(slint::Image::from_rgba8(buf));
-                        ui.set_stats(line.into());
-                    })
+                    .upgrade_in_event_loop(move |ui| ui.set_frame(slint::Image::from_rgba8(buf)))
                     .is_err()
                 {
                     break; // window closed
@@ -565,6 +679,51 @@ fn decode_display_loop(
             }
             Ok(None) => {} // decoder needs more data
             Err(e) => eprintln!("viewer: decode: {e}"),
+        }
+    }
+}
+
+/// Merges frame samples, host control messages and network stats into the
+/// overlay text about once a second. Also passes `ScreenInfo` to the UI, which
+/// needs the remote size to map the pointer onto the picture.
+#[cfg(windows)]
+fn stats_loop(
+    samples: std::sync::mpsc::Receiver<FrameSample>,
+    mut control_rx: tokio::sync::mpsc::UnboundedReceiver<addesk_core::proto::ControlMessage>,
+    mut net_rx: tokio::sync::mpsc::UnboundedReceiver<addesk_core::transport::NetStats>,
+    weak: slint::Weak<MainWindow>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    let mut stats = stats::ViewerStats::new(Instant::now());
+    loop {
+        match samples.recv_timeout(Duration::from_millis(200)) {
+            Ok(s) => stats.on_frame(s.encoded_bytes, s.decode),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break, // decode thread ended
+        }
+        while let Ok(msg) = control_rx.try_recv() {
+            if let Some((w, h)) = stats.on_control(&msg) {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_remote_width(w as i32);
+                    ui.set_remote_height(h as i32);
+                });
+            }
+        }
+        while let Ok(n) = net_rx.try_recv() {
+            stats.on_net(n);
+        }
+        if let Some(text) = stats.tick(Instant::now()) {
+            if weak
+                .upgrade_in_event_loop(move |ui| {
+                    ui.set_stats(text.compact.into());
+                    ui.set_stats_detail(text.detail.into());
+                })
+                .is_err()
+            {
+                break; // window closed
+            }
         }
     }
 }
@@ -584,9 +743,9 @@ fn run_view_snapshot(
     let local_ip = local_ipv4();
     let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    // No input is sent in snapshot mode, but the sender must stay alive: the
-    // viewer treats a closed input source as "done".
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    // No input or stats in snapshot mode.
+    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (net_tx, _net_rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<(u32, u32)>();
 
     // Decode thread: save the first decodable frame, then signal done.
@@ -632,7 +791,6 @@ fn run_view_snapshot(
             }
         };
         let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-        let _keep_input_open = input_tx;
         let _ = rt.block_on(run_viewer(
             addr,
             local_ip,
@@ -640,6 +798,7 @@ fn run_view_snapshot(
                 video_tx,
                 control_tx,
                 input_rx,
+                net_tx,
             },
         ));
     });
@@ -681,6 +840,331 @@ fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     }
+}
+
+/// Measures click-to-picture latency and frame rate (task 6.2 / 6.4).
+///
+/// Run `addesk-desktop host` on the same PC first. The probe connects as a
+/// viewer, shows a small black square (always on top, at a fixed spot), and
+/// then repeatedly clicks it **through the real input path**: an `InputEvent`
+/// goes over WebRTC to the host, the host injects the click with `SendInput`,
+/// the square flips colour, the host captures and encodes the change, and the
+/// probe decodes the video and watches the square's pixels. Each trial times:
+///
+/// - input:  click sent  -> click arrives at the square
+/// - video:  click arrives -> the flip is visible in a decoded frame
+/// - total:  click sent  -> flip visible (everything but display scan-out)
+///
+/// Then a motion phase enlarges the square and animates it every frame for a
+/// few seconds, and reports the frame rate the viewer actually receives, the
+/// host's encode time and the network round-trip time.
+///
+/// Note: it moves this PC's pointer onto the probe square while it runs.
+#[cfg(windows)]
+fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+    use addesk_codec::{H264Decoder, VideoDecoder};
+    use addesk_core::proto::{ControlMessage, InputEvent, MouseButton};
+    use addesk_core::transport::{run_viewer, NetStats, ViewerHandles};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+
+    const TRIALS: usize = 20;
+    // Where the square goes (physical pixels on the primary monitor).
+    const PROBE_X: i32 = 160;
+    const PROBE_Y: i32 = 160;
+
+    let ui = ProbeWindow::new()?;
+    ui.window().set_position(slint::PhysicalPosition::new(PROBE_X, PROBE_Y));
+
+    // The moment the square last received a click.
+    let clicked: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    {
+        let clicked = clicked.clone();
+        ui.on_clicked_at(move || *clicked.lock().unwrap() = Some(Instant::now()));
+    }
+
+    let local_ip = local_ipv4();
+    let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (input_tx, input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetStats>();
+
+    // Pixel to watch in the decoded video (set once the window geometry is known).
+    let watch_x = Arc::new(AtomicU32::new(u32::MAX));
+    let watch_y = Arc::new(AtomicU32::new(u32::MAX));
+    // Decode thread -> controller: (when the frame was decoded, luma at the
+    // watched pixel, encoded size).
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(Instant, f32, usize)>();
+    // Set by the controller to save the next decoded frame as a PNG.
+    let dump_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    {
+        let (wx, wy) = (watch_x.clone(), watch_y.clone());
+        let dump_path = dump_path.clone();
+        std::thread::spawn(move || {
+            let mut decoder = match H264Decoder::new() {
+                Ok(d) => d,
+                Err(e) => return eprintln!("probe: decoder: {e}"),
+            };
+            while let Some(data) = video_rx.blocking_recv() {
+                if let Ok(Some(f)) = decoder.decode(&data) {
+                    let now = Instant::now();
+                    if let Some(path) = dump_path.lock().unwrap().take() {
+                        let buf = bgra_frame_to_rgba_buffer(&f);
+                        let _ = image::save_buffer(&path, buf.as_bytes(), f.width, f.height, image::ExtendedColorType::Rgba8);
+                    }
+                    let (x, y) = (wx.load(Ordering::Relaxed), wy.load(Ordering::Relaxed));
+                    let luma = sample_luma(&f, x, y).unwrap_or(-1.0);
+                    if seen_tx.send((now, luma, data.len())).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // Transport.
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => return eprintln!("probe: runtime: {e}"),
+        };
+        let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
+        if let Err(e) = rt.block_on(run_viewer(
+            addr,
+            local_ip,
+            ViewerHandles {
+                video_tx,
+                control_tx,
+                input_rx,
+                net_tx,
+            },
+        )) {
+            eprintln!("probe: connection ended: {e}");
+        }
+    });
+
+    // Controller: runs the trials off the UI thread, then quits the window.
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<String, String> {
+            // 1. Wait for the remote size.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let (rw, rh) = loop {
+                if Instant::now() > deadline {
+                    return Err(format!("no ScreenInfo from {host_ip}:{SIGNALING_PORT} — is `addesk-desktop host` running?"));
+                }
+                match control_rx.try_recv() {
+                    Ok(ControlMessage::ScreenInfo { width, height }) => break (width, height),
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            };
+
+            // 2. Where is the square, in physical pixels?
+            let (geo_tx, geo_rx) = std::sync::mpsc::channel();
+            weak.upgrade_in_event_loop(move |ui| {
+                let p = ui.window().position();
+                let s = ui.window().size();
+                let _ = geo_tx.send((p.x, p.y, s.width as i32, s.height as i32));
+            })
+            .map_err(|e| e.to_string())?;
+            let (px, py, sw, sh) = geo_rx.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+            let (cx, cy) = (px + sw / 2, py + sh / 2);
+            if cx < 0 || cy < 0 || cx as u32 >= rw || cy as u32 >= rh {
+                return Err(format!("probe square at ({cx}, {cy}) is not on the {rw}x{rh} captured screen"));
+            }
+            watch_x.store(cx as u32, Ordering::Relaxed);
+            watch_y.store(cy as u32, Ordering::Relaxed);
+            let (fx, fy) = (cx as f32 / rw as f32, cy as f32 / rh as f32);
+
+            // Latest luma of the watched pixel, draining older samples.
+            let latest = |rx: &std::sync::mpsc::Receiver<(Instant, f32, usize)>, wait: Duration| {
+                let mut last = None;
+                let end = Instant::now() + wait;
+                while let Ok(s) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    last = Some(s);
+                    if Instant::now() >= end {
+                        break;
+                    }
+                }
+                last
+            };
+
+            // 3. Let the video settle (the square appears; the host sends a
+            //    sharp frame after its still delay).
+            let mut state = latest(&seen_rx, Duration::from_millis(1500)).map(|s| s.1).unwrap_or(-1.0);
+            if state < 0.0 {
+                return Err("no video frames showing the probe square".into());
+            }
+
+            // 4. Click trials.
+            let click = |tx: &mpsc::UnboundedSender<InputEvent>| {
+                let _ = tx.send(InputEvent::MouseMove { x: fx, y: fy });
+                let _ = tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
+                let _ = tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: false });
+            };
+            let mut totals = Vec::new();
+            let mut inputs = Vec::new();
+            let mut videos = Vec::new();
+            let mut misses = 0;
+            for _ in 0..TRIALS {
+                // Drop any old samples so only frames after the click count.
+                while seen_rx.try_recv().is_ok() {}
+                *clicked.lock().unwrap() = None;
+                let want_bright = state < 128.0;
+                let t0 = Instant::now();
+                click(&input_tx);
+                let deadline = t0 + Duration::from_secs(2);
+                let mut hit = None;
+                while let Ok((t, luma, _)) = seen_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    if (want_bright && luma > 180.0) || (!want_bright && luma >= 0.0 && luma < 75.0) {
+                        hit = Some((t, luma));
+                        break;
+                    }
+                }
+                match hit {
+                    Some((t1, luma)) => {
+                        state = luma;
+                        totals.push(t1 - t0);
+                        if let Some(tc) = *clicked.lock().unwrap() {
+                            inputs.push(tc.saturating_duration_since(t0));
+                            videos.push(t1.saturating_duration_since(tc));
+                        }
+                    }
+                    None => misses += 1,
+                }
+                // Pause, so each trial starts from a still screen, as a real
+                // click on an idle desktop would.
+                std::thread::sleep(Duration::from_millis(250));
+                while seen_rx.try_recv().is_ok() {}
+            }
+            if totals.is_empty() {
+                return Err(format!("none of {TRIALS} clicks showed up in the video"));
+            }
+
+            // 5. Motion phase: a large window animated every frame.
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_big(true);
+                ui.set_animate(true);
+            });
+            std::thread::sleep(Duration::from_millis(1500)); // warm up
+            while seen_rx.try_recv().is_ok() {}
+            while control_rx.try_recv().is_ok() {}
+            // Optional proof the motion is really in the video: ask the decode
+            // thread to save the next frame (ADDESK_PROBE_DUMP=<path.png>).
+            if let Some(path) = std::env::var_os("ADDESK_PROBE_DUMP") {
+                *dump_path.lock().unwrap() = Some(path.to_string_lossy().into_owned());
+            }
+            let motion_start = Instant::now();
+            let mut frames = 0u32;
+            let mut bytes = 0u64;
+            let mut host = Vec::new();
+            let mut rtt = Vec::new();
+            while motion_start.elapsed() < Duration::from_secs(5) {
+                if let Ok((_, _, n)) = seen_rx.recv_timeout(Duration::from_millis(50)) {
+                    frames += 1;
+                    bytes += n as u64;
+                }
+                while let Ok(m) = control_rx.try_recv() {
+                    if let ControlMessage::HostStats { fps, encode_ms, kbps } = m {
+                        host.push((fps, encode_ms, kbps));
+                    }
+                }
+                while let Ok(n) = net_rx.try_recv() {
+                    if let Some(r) = n.rtt_ms {
+                        rtt.push(r);
+                    }
+                }
+            }
+            let secs = motion_start.elapsed().as_secs_f64();
+            let _ = weak.upgrade_in_event_loop(|ui| ui.set_animate(false));
+
+            // 6. Report.
+            let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+            let summary = |name: &str, v: &mut Vec<Duration>| -> String {
+                if v.is_empty() {
+                    return format!("{name:<7} n/a");
+                }
+                v.sort();
+                let p = |q: f64| ms(&v[((v.len() - 1) as f64 * q).round() as usize]);
+                format!(
+                    "{name:<7} median {:6.1} ms   p90 {:6.1} ms   min {:6.1} ms   max {:6.1} ms",
+                    p(0.5),
+                    p(0.9),
+                    ms(&v[0]),
+                    ms(&v[v.len() - 1])
+                )
+            };
+            let host_line = if host.is_empty() {
+                "host    n/a".to_string()
+            } else {
+                let n = host.len() as f32;
+                let fps = host.iter().map(|h| h.0).sum::<f32>() / n;
+                let enc = host.iter().map(|h| h.1).sum::<f32>() / n;
+                let kbps = host.iter().map(|h| h.2 as f32).sum::<f32>() / n;
+                format!("host    {fps:.1} fps encoded   encode {enc:.1} ms/frame   {:.1} Mbps", kbps / 1000.0)
+            };
+            let rtt_line = if rtt.is_empty() {
+                "network RTT n/a".to_string()
+            } else {
+                rtt.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                format!("network RTT median {:.2} ms", rtt[rtt.len() / 2])
+            };
+            Ok(format!(
+                "screen  {rw}x{rh}, probe square at ({cx}, {cy})\n\
+                 clicks  {} of {TRIALS} seen ({misses} missed)\n\
+                 {}\n{}\n{}\n\
+                 motion  1280x720 animated region for {secs:.1} s:\n\
+                 viewer  {:.1} fps received   {:.1} Mbps\n\
+                 {host_line}\n{rtt_line}",
+                totals.len(),
+                summary("total", &mut totals),
+                summary("input", &mut inputs),
+                summary("video", &mut videos),
+                frames as f64 / secs,
+                bytes as f64 * 8.0 / 1_000_000.0 / secs,
+            ))
+        })();
+        match result {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("latency-probe: {line}");
+                }
+            }
+            Err(e) => eprintln!("latency-probe: FAILED: {e}"),
+        }
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    });
+
+    ui.run()?;
+    Ok(())
+}
+
+/// Average luma of a 5x5 patch centred on (x, y) in a BGRA frame.
+#[cfg(windows)]
+fn sample_luma(frame: &addesk_capture::Frame, x: u32, y: u32) -> Option<f32> {
+    if x == u32::MAX || x + 2 >= frame.width || y + 2 >= frame.height || x < 2 || y < 2 {
+        return None;
+    }
+    let mut sum = 0.0;
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let o = ((y + dy - 2) * frame.stride + (x + dx - 2) * 4) as usize;
+            let (b, g, r) = (frame.data[o] as f32, frame.data[o + 1] as f32, frame.data[o + 2] as f32);
+            sum += 0.299 * r + 0.587 * g + 0.114 * b;
+        }
+    }
+    Some(sum / 25.0)
+}
+
+#[cfg(not(windows))]
+fn run_latency_probe(_host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("latency-probe is Windows-only in phase 1");
+    std::process::exit(1);
 }
 
 #[cfg(not(windows))]

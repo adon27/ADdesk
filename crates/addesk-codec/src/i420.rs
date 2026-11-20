@@ -89,9 +89,13 @@ impl I420Buffer {
 
 /// How many threads to use for colour conversion: the CPU's parallelism,
 /// capped at 8 (beyond that the strips are too thin to pay for themselves).
+/// `ADDESK_CONV_THREADS` overrides it (for measurement).
 fn worker_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
+        if let Some(n) = std::env::var("ADDESK_CONV_THREADS").ok().and_then(|s| s.parse::<usize>().ok()) {
+            return n.clamp(1, 64);
+        }
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)

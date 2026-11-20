@@ -40,6 +40,9 @@ pub struct HostHandles {
     pub force_keyframe_tx: mpsc::UnboundedSender<()>,
     /// Input events received from the viewer, to inject on this machine.
     pub input_tx: mpsc::UnboundedSender<InputEvent>,
+    /// Extra control messages for the viewer (for example `HostStats`). Sent
+    /// once the control channel is open; earlier ones wait in the channel.
+    pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
 }
 
 /// Handles the viewer side uses to talk to the rest of the app.
@@ -50,6 +53,17 @@ pub struct ViewerHandles {
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
     /// Input events to send to the host (mouse and keyboard).
     pub input_rx: mpsc::UnboundedReceiver<InputEvent>,
+    /// Network statistics from the WebRTC stack, about once a second.
+    pub net_tx: mpsc::UnboundedSender<NetStats>,
+}
+
+/// Network statistics the viewer reports for its overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetStats {
+    /// Round-trip time to the host, if str0m has measured it.
+    pub rtt_ms: Option<f32>,
+    /// Fraction of incoming packets lost (0.0..=1.0), if known.
+    pub loss: Option<f32>,
 }
 
 /// A transport error.
@@ -111,7 +125,7 @@ pub async fn run_host(
     let (mut tcp, peer) = listener.accept().await?;
     tracing::info!("host: viewer connected from {peer}");
 
-    let udp = UdpSocket::bind(SocketAddr::new(advertise_ip, 0)).await?;
+    let udp = bind_udp(SocketAddr::new(advertise_ip, 0))?;
     let udp_addr = SocketAddr::new(advertise_ip, udp.local_addr()?.port());
 
     let mut rtc = Rtc::builder().clear_codecs().enable_h264(true).build(Instant::now());
@@ -136,6 +150,7 @@ pub async fn run_host(
 
     let start = Instant::now();
     let mut connected = false;
+    let mut control_open = false;
     let mut buf = vec![0u8; 2000];
 
     loop {
@@ -152,6 +167,7 @@ pub async fn run_host(
                         tracing::info!("host: connected");
                     }
                     Event::ChannelOpen(id, _) if id == control_cid => {
+                        control_open = true;
                         send_control(
                             &mut rtc,
                             control_cid,
@@ -212,6 +228,9 @@ pub async fn run_host(
                     ))?;
                 }
             }
+            Some(msg) = handles.control_out_rx.recv(), if control_open => {
+                send_control(&mut rtc, control_cid, &msg);
+            }
             maybe = handles.video_rx.recv(), if connected => {
                 match maybe {
                     Some(data) => write_video(&mut rtc, mid, start, data),
@@ -242,10 +261,15 @@ pub async fn run_viewer(
     let offer = SdpOffer::from_sdp_string(&String::from_utf8_lossy(&offer_bytes))
         .map_err(|e| TransportError::Sdp(e.to_string()))?;
 
-    let udp = UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?;
+    let udp = bind_udp(SocketAddr::new(local_ip, 0))?;
     let udp_addr = SocketAddr::new(local_ip, udp.local_addr()?.port());
 
-    let mut rtc = Rtc::builder().clear_codecs().enable_h264(true).build(Instant::now());
+    let mut rtc = Rtc::builder()
+        .clear_codecs()
+        .enable_h264(true)
+        // PeerStats (RTT, loss) about once a second, for the overlay.
+        .set_stats_interval(Some(std::time::Duration::from_secs(1)))
+        .build(Instant::now());
     let candidate =
         Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
     rtc.add_local_candidate(candidate);
@@ -272,6 +296,20 @@ pub async fn run_viewer(
                 Output::Event(event) => match event {
                     Event::Connected => tracing::info!("viewer: connected"),
                     Event::ChannelOpen(id, label) if label == "input" => input_cid = Some(id),
+                    Event::PeerStats(s) => {
+                        // PeerStats.rtt comes from congestion feedback, which
+                        // only the sender has; a viewer falls back to the ICE
+                        // pair's STUN round-trip time.
+                        let rtt = s.rtt.or_else(|| {
+                            s.selected_candidate_pair
+                                .as_ref()
+                                .and_then(|p| p.current_round_trip_time)
+                        });
+                        let _ = handles.net_tx.send(NetStats {
+                            rtt_ms: rtt.map(|d| d.as_secs_f32() * 1000.0),
+                            loss: s.ingress_loss_fraction,
+                        });
+                    }
                     Event::MediaAdded(m) => video_mid = Some(m.mid),
                     Event::MediaData(d) => {
                         // A gap means the last frame was incomplete: ask for a
@@ -316,15 +354,38 @@ pub async fn run_viewer(
                     ))?;
                 }
             }
-            maybe = handles.input_rx.recv(), if input_cid.is_some() => {
-                match maybe {
-                    Some(event) => send_input(&mut rtc, input_cid.unwrap(), &event),
-                    None => return Ok(()), // viewer closed its input source
-                }
+            // A closed input source (None) just disables this branch: a viewer
+            // that stops sending input keeps watching.
+            Some(event) = handles.input_rx.recv(), if input_cid.is_some() => {
+                send_input(&mut rtc, input_cid.unwrap(), &event);
             }
         }
     }
     Ok(())
+}
+
+/// UDP socket buffer size. A video frame leaves as one burst of packets (str0m
+/// does not pace without bandwidth estimation), and a full-screen key frame can
+/// be several megabytes. Windows' default 64 KB receive buffer overflows on
+/// such a burst, which turns into loss, key-frame requests and multi-second
+/// stalls. 8 MB holds the largest frames.
+const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Binds a non-blocking UDP socket with large send and receive buffers.
+fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(SockProtocol::UDP))?;
+    // Best effort: the OS may cap the size; a smaller buffer still works.
+    let _ = socket.set_recv_buffer_size(UDP_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_BUFFER_BYTES);
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    tracing::debug!(
+        "udp buffers: recv {:?}, send {:?}",
+        socket.recv_buffer_size(),
+        socket.send_buffer_size()
+    );
+    UdpSocket::from_std(socket.into())
 }
 
 /// Writes one encoded H.264 frame to the video track. str0m packetizes the
@@ -421,6 +482,14 @@ mod tests {
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
         let (fk_tx, _fk_rx) = mpsc::unbounded_channel::<()>();
         let (host_input_tx, mut host_input_rx) = mpsc::unbounded_channel::<InputEvent>();
+        let (ctrl_out_tx, ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        // Queued before the channel opens: must still arrive.
+        let host_stats = ControlMessage::HostStats {
+            fps: 30.0,
+            encode_ms: 12.5,
+            kbps: 4000,
+        };
+        ctrl_out_tx.send(host_stats.clone()).unwrap();
         let host = tokio::spawn(run_host(
             listener,
             ip,
@@ -429,6 +498,7 @@ mod tests {
                 video_rx,
                 force_keyframe_tx: fk_tx,
                 input_tx: host_input_tx,
+                control_out_rx: ctrl_out_rx,
             },
         ));
 
@@ -436,6 +506,7 @@ mod tests {
         let (recv_video_tx, mut recv_video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (recv_ctrl_tx, mut recv_ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let (send_input_tx, send_input_rx) = mpsc::unbounded_channel::<InputEvent>();
+        let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetStats>();
         let viewer = tokio::spawn(run_viewer(
             SocketAddr::new(ip, port),
             ip,
@@ -443,6 +514,7 @@ mod tests {
                 video_tx: recv_video_tx,
                 control_tx: recv_ctrl_tx,
                 input_rx: send_input_rx,
+                net_tx,
             },
         ));
 
@@ -450,7 +522,8 @@ mod tests {
         tokio::spawn(async move {
             let mut enc = H264Encoder::new(2_000_000, 30.0).unwrap();
             let frame = solid_frame(320, 240);
-            for i in 0..90u32 {
+            // Keep feeding for the whole test (it aborts the tasks at the end).
+            for i in 0..1500u32 {
                 let e = enc.encode(&frame, i == 0).unwrap();
                 if video_tx.send(e.data).await.is_err() {
                     break;
@@ -502,6 +575,35 @@ mod tests {
             .await
             .expect("timed out waiting for input event at the host");
         assert_eq!(got, Some(sent), "host received the wrong input event");
+
+        // The host's queued HostStats reaches the viewer (after ScreenInfo).
+        let stats = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match recv_ctrl_rx.recv().await {
+                    Some(m @ ControlMessage::HostStats { .. }) => return Some(m),
+                    Some(_) => continue,
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for HostStats");
+        assert_eq!(stats, Some(host_stats));
+
+        // The viewer reports network stats from str0m, with a measured RTT.
+        let net = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match net_rx.recv().await {
+                    Some(n) if n.rtt_ms.is_some() => return Some(n),
+                    Some(_) => continue,
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for NetStats with an RTT");
+        let rtt = net.and_then(|n| n.rtt_ms).unwrap();
+        assert!(rtt >= 0.0 && rtt < 1000.0, "implausible loopback RTT {rtt} ms");
 
         host.abort();
         viewer.abort();

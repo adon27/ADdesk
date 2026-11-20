@@ -10,6 +10,8 @@ addesk-proto.workspace = true
 str0m = "0.25"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 tracing = "0.1"
+# Already in the tree via tokio; used to enlarge the UDP socket buffers.
+socket2 = "0.6"
 
 [dev-dependencies]
 addesk-capture.workspace = true

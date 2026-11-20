@@ -150,6 +150,7 @@ dependencies = [
  "addesk-capture",
  "addesk-codec",
  "addesk-proto",
+ "socket2",
  "str0m",
  "tokio",
  "tracing",
