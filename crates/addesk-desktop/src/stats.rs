@@ -24,6 +24,8 @@ struct HostNumbers {
     fps: f32,
     encode_ms: f32,
     kbps: u32,
+    target_kbps: u32,
+    estimate_kbps: u32,
 }
 
 /// Aggregates viewer statistics over one-second windows.
@@ -71,11 +73,15 @@ impl ViewerStats {
                 fps,
                 encode_ms,
                 kbps,
+                target_kbps,
+                estimate_kbps,
             } => {
                 self.host = Some(HostNumbers {
                     fps,
                     encode_ms,
                     kbps,
+                    target_kbps,
+                    estimate_kbps,
                 });
                 None
             }
@@ -131,6 +137,15 @@ impl ViewerStats {
             ),
             None => "-".to_string(),
         };
+        let rate = match self.host {
+            Some(h) if h.estimate_kbps > 0 => format!(
+                "target {:.1} Mbps of estimated {:.1} Mbps",
+                h.target_kbps as f64 / 1000.0,
+                h.estimate_kbps as f64 / 1000.0
+            ),
+            Some(h) => format!("target {:.1} Mbps (no estimate yet)", h.target_kbps as f64 / 1000.0),
+            None => "-".to_string(),
+        };
 
         let compact = format!("{res}   {fps:.0} fps   {mbps:.1} Mbps   RTT {rtt}");
         let detail = format!(
@@ -138,6 +153,7 @@ impl ViewerStats {
              received  {fps:.0} fps   {mbps:.1} Mbps\n\
              decode    {decode_ms:.1} ms/frame (incl. colour conversion)\n\
              host      {host}\n\
+             bitrate   {rate}\n\
              network   RTT {rtt}   loss {loss}\n\
              (a still screen sends no frames, so fps drops to 0)"
         );
@@ -173,6 +189,8 @@ mod tests {
             fps: 29.6,
             encode_ms: 21.04,
             kbps: 8000,
+            target_kbps: 10_800,
+            estimate_kbps: 12_000,
         });
         s.on_net(NetStats {
             rtt_ms: Some(1.3),
@@ -187,6 +205,11 @@ mod tests {
         assert!(t.detail.contains("decode    4.0 ms/frame"), "{}", t.detail);
         assert!(t.detail.contains("host      30 fps   encode 21.0 ms   8.0 Mbps"), "{}", t.detail);
         assert!(t.detail.contains("loss 0.0 %"), "{}", t.detail);
+        assert!(
+            t.detail.contains("bitrate   target 10.8 Mbps of estimated 12.0 Mbps"),
+            "{}",
+            t.detail
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@
 // The window is defined in `ui/main.slint` and compiled by `build.rs`.
 slint::include_modules!();
 
+mod bitrate;
 mod stats;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -355,11 +356,13 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<addesk_core::proto::InputEvent>();
     // Host statistics flow capture-thread -> transport -> viewer.
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
+    // Bandwidth estimate flows transport -> capture-thread (latest value only).
+    let (estimate_tx, estimate_rx) = tokio::sync::watch::channel(0u32);
 
     std::thread::Builder::new()
         .name("capture-encode".to_string())
         .spawn(move || {
-            if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx, ctrl_out_tx) {
+            if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx, ctrl_out_tx, estimate_rx) {
                 eprintln!("capture/encode stopped: {e}");
             }
         })?;
@@ -393,6 +396,8 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
                 force_keyframe_tx: force_key_tx,
                 input_tx,
                 control_out_rx: ctrl_out_rx,
+                estimate_tx,
+                max_bitrate_bps: bitrate::PROBE_CEILING,
             },
         )
         .await
@@ -402,12 +407,6 @@ fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The host's normal encoder bitrate.
-const BASE_BITRATE: u32 = 12_000_000;
-/// Bitrate for the one sharp frame sent when the screen goes still. Rate
-/// control reacts slowly to a runtime change, so the boost must be large
-/// (~30x) to reach full quality; see the codec tests.
-const SHARP_BITRATE: u32 = 250_000_000;
 /// How long the screen must be unchanged before the sharp frame is sent.
 const SHARPEN_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -436,8 +435,12 @@ enum Sent {
 /// - Pointer-only updates never reach here (the capturer filters them), and a
 ///   frame identical to the last one is skipped, so a still screen costs no
 ///   encoding.
+/// - The encoder's bitrate follows the network's bandwidth estimate
+///   ([`bitrate::encoder_target`]), so a slower link gets a lower bitrate
+///   instead of a growing queue.
 /// - After [`SHARPEN_AFTER`] of stillness, the last frame is sent once more as a
-///   high-bitrate key frame, so text sharpens when you stop moving.
+///   high-bitrate key frame, so text sharpens when you stop moving — but only
+///   if the link can carry it quickly ([`bitrate::sharp_allowed`]).
 /// - Owed key frames go out even on a still screen (re-encoding the last
 ///   frame), retried every 100 ms until there is room.
 /// - About once a second, `HostStats` go to the viewer for its overlay.
@@ -447,16 +450,23 @@ fn capture_encode_loop(
     video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut force_key_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     stats_tx: tokio::sync::mpsc::UnboundedSender<addesk_core::proto::ControlMessage>,
+    mut estimate_rx: tokio::sync::watch::Receiver<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_capture::{CaptureError, Frame, ScreenCapturer};
     use addesk_codec::{H264Encoder, VideoEncoder};
     use addesk_core::proto::ControlMessage;
+    use addesk_core::transport::INITIAL_ESTIMATE_BPS;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc::error::TrySendError;
 
     let verbose = std::env::var_os("ADDESK_VERBOSE").is_some();
     let simulate_still = std::env::var_os("ADDESK_SIMULATE_STILL").is_some();
-    let mut encoder = H264Encoder::new(BASE_BITRATE, 60.0)?;
+
+    // Start where the transport's estimator starts; follow it from there.
+    let mut estimate = INITIAL_ESTIMATE_BPS;
+    let mut target = bitrate::encoder_target(estimate);
+    let mut encoder = H264Encoder::new(target, 60.0)?;
+    let mut last_sharp_bytes: Option<u64> = None;
 
     // `last` is the newest picture of the screen; `dirty` means it has not been
     // sent yet; `need_key` means the next frame sent must be a key frame.
@@ -511,6 +521,23 @@ fn capture_encode_loop(
             need_key = true;
         }
 
+        // Follow the bandwidth estimate (task 4.5).
+        if estimate_rx.has_changed().unwrap_or(false) {
+            estimate = *estimate_rx.borrow_and_update();
+            let new_target = bitrate::encoder_target(estimate);
+            if bitrate::worth_changing(target, new_target) {
+                encoder.set_bitrate(new_target)?;
+                if verbose {
+                    eprintln!(
+                        "host: estimate {:.2} Mbps -> encoder {:.2} Mbps",
+                        estimate as f64 / 1e6,
+                        new_target as f64 / 1e6
+                    );
+                }
+                target = new_target;
+            }
+        }
+
         // ADDESK_SIMULATE_STILL=1 ignores every change DXGI reports, which is
         // what a perfectly still screen looks like (for testing on a PC whose
         // screen never stops moving).
@@ -559,22 +586,30 @@ fn capture_encode_loop(
                 Sent::Busy => need_key = true,
                 Sent::Closed => break,
             }
-        } else if !sharpened && last_change.elapsed() >= SHARPEN_AFTER {
-            // Still for a moment: send one sharp key frame, then go back to the
-            // normal bitrate. If there is no room, try again next time round.
-            encoder.set_bitrate(SHARP_BITRATE)?;
+        } else if !sharpened
+            && last_change.elapsed() >= SHARPEN_AFTER
+            && bitrate::sharp_allowed(estimate, last_sharp_bytes)
+        {
+            // Still for a moment, and the link can take it: send one sharp key
+            // frame, then go back to the normal bitrate. If there is no room,
+            // or the link is too slow just now, try again next time round.
+            encoder.set_bitrate(bitrate::sharp_bitrate(target))?;
             encoder.force_key_frame();
             let (bytes_before, t) = (win.bytes, Instant::now());
             let sent = offer(&mut encoder, &last, true, &mut win)?;
-            encoder.set_bitrate(BASE_BITRATE)?;
+            encoder.set_bitrate(target)?;
             match sent {
                 Sent::Yes => {
                     sharpened = true;
+                    let size = win.bytes - bytes_before;
+                    last_sharp_bytes = Some(size);
                     if verbose {
                         eprintln!(
-                            "host: sharp frame {} KB in {:.1} ms",
-                            (win.bytes - bytes_before) / 1024,
-                            t.elapsed().as_secs_f64() * 1000.0
+                            "host: sharp frame {} KB in {:.1} ms (~{:.0} ms to pace out at {:.1} Mbps)",
+                            size / 1024,
+                            t.elapsed().as_secs_f64() * 1000.0,
+                            bitrate::pacing_time(size, estimate).as_secs_f64() * 1000.0,
+                            estimate as f64 / 1e6
                         );
                     }
                 }
@@ -594,6 +629,8 @@ fn capture_encode_loop(
                     0.0
                 },
                 kbps: (win.bytes as f64 * 8.0 / 1000.0 / secs) as u32,
+                target_kbps: target / 1000,
+                estimate_kbps: estimate / 1000,
             });
             win_start = Instant::now();
             win = Window::default();
@@ -1077,6 +1114,10 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
                 let _ = tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: true });
                 let _ = tx.send(InputEvent::MouseButton { button: MouseButton::Left, pressed: false });
             };
+            let pause_ms: u64 = std::env::var("ADDESK_PROBE_PAUSE_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(250);
             let mut totals = Vec::new();
             let mut inputs = Vec::new();
             let mut videos = Vec::new();
@@ -1108,8 +1149,10 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
                     None => misses += 1,
                 }
                 // Pause, so each trial starts from a still screen, as a real
-                // click on an idle desktop would.
-                std::thread::sleep(Duration::from_millis(250));
+                // click on an idle desktop would. ADDESK_PROBE_PAUSE_MS longer
+                // than the host's 400 ms still delay makes every click follow a
+                // sharp frame (the worst case for the pacer queue).
+                std::thread::sleep(Duration::from_millis(pause_ms));
                 while seen_rx.try_recv().is_ok() {}
             }
             if totals.is_empty() {
@@ -1134,14 +1177,23 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
             let mut bytes = 0u64;
             let mut host = Vec::new();
             let mut rtt = Vec::new();
+            let mut rates: Option<(u32, u32)> = None;
             while motion_start.elapsed() < Duration::from_secs(5) {
                 if let Ok((_, _, n)) = seen_rx.recv_timeout(Duration::from_millis(50)) {
                     frames += 1;
                     bytes += n as u64;
                 }
                 while let Ok(m) = control_rx.try_recv() {
-                    if let ControlMessage::HostStats { fps, encode_ms, kbps } = m {
+                    if let ControlMessage::HostStats {
+                        fps,
+                        encode_ms,
+                        kbps,
+                        target_kbps,
+                        estimate_kbps,
+                    } = m
+                    {
                         host.push((fps, encode_ms, kbps));
+                        rates = Some((target_kbps, estimate_kbps));
                     }
                 }
                 while let Ok(n) = net_rx.try_recv() {
@@ -1184,13 +1236,21 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
                 rtt.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 format!("network RTT median {:.2} ms", rtt[rtt.len() / 2])
             };
+            let rate_line = match rates {
+                Some((t, e)) => format!(
+                    "bitrate encoder target {:.1} Mbps, estimate {:.1} Mbps (at the end)",
+                    t as f64 / 1000.0,
+                    e as f64 / 1000.0
+                ),
+                None => "bitrate n/a".to_string(),
+            };
             Ok(format!(
-                "screen  {rw}x{rh}, probe square at ({cx}, {cy})\n\
+                "screen  {rw}x{rh}, probe square at ({cx}, {cy}), {pause_ms} ms between clicks\n\
                  clicks  {} of {TRIALS} seen ({misses} missed)\n\
                  {}\n{}\n{}\n\
                  motion  1280x720 animated region for {secs:.1} s:\n\
                  viewer  {:.1} fps received   {:.1} Mbps\n\
-                 {host_line}\n{rtt_line}",
+                 {host_line}\n{rate_line}\n{rtt_line}",
                 totals.len(),
                 summary("total", &mut totals),
                 summary("input", &mut inputs),

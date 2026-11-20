@@ -42,11 +42,15 @@ pub enum ControlMessage {
     Bye,
     /// The host's own numbers, sent about once a second for the viewer's
     /// statistics overlay: frames encoded per second, average encode time per
-    /// frame (including colour conversion), and the encoded bitrate.
+    /// frame (including colour conversion), the encoded bitrate, the bitrate the
+    /// encoder is aiming for, and the network's bandwidth estimate it is derived
+    /// from (0 until the first estimate).
     HostStats {
         fps: f32,
         encode_ms: f32,
         kbps: u32,
+        target_kbps: u32,
+        estimate_kbps: u32,
     },
 }
 
@@ -96,6 +100,8 @@ mod tests {
                 fps: 29.5,
                 encode_ms: 21.25,
                 kbps: 8000,
+                target_kbps: 10_800,
+                estimate_kbps: 12_000,
             },
         ];
         for msg in cases {

@@ -27,6 +27,7 @@ use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::ChannelId;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use addesk_proto::{wire, ControlMessage, InputEvent, PROTOCOL_VERSION};
@@ -43,7 +44,20 @@ pub struct HostHandles {
     /// Extra control messages for the viewer (for example `HostStats`). Sent
     /// once the control channel is open; earlier ones wait in the channel.
     pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    /// The network's estimate of the bandwidth available for sending, in bits
+    /// per second (0 until the first estimate). The capture side sets the
+    /// encoder's bitrate from it. A watch channel: only the latest value matters.
+    pub estimate_tx: tokio::sync::watch::Sender<u32>,
+    /// The highest video bitrate the host wants (bits per second). The
+    /// estimator probes up to this, and no further.
+    pub max_bitrate_bps: u32,
 }
+
+/// Where the bandwidth estimate starts, before any feedback has arrived. Media
+/// is paced at about 1.1x the estimate, so too low a start makes the first key
+/// frame slow to arrive; too high risks loss on a slow link until the estimator
+/// backs off. 8 Mbps suits the LAN target of phase 1.
+pub const INITIAL_ESTIMATE_BPS: u32 = 8_000_000;
 
 /// Handles the viewer side uses to talk to the rest of the app.
 pub struct ViewerHandles {
@@ -128,7 +142,19 @@ pub async fn run_host(
     let udp = bind_udp(SocketAddr::new(advertise_ip, 0))?;
     let udp_addr = SocketAddr::new(advertise_ip, udp.local_addr()?.port());
 
-    let mut rtc = Rtc::builder().clear_codecs().enable_h264(true).build(Instant::now());
+    // Bandwidth estimation (transport-wide congestion control). It also turns on
+    // str0m's pacer: media leaves at ~1.1x the estimate in bursts of at most
+    // 63 KB, instead of a whole frame at once.
+    let initial = INITIAL_ESTIMATE_BPS.min(handles.max_bitrate_bps.max(1));
+    let mut rtc = Rtc::builder()
+        .clear_codecs()
+        .enable_h264(true)
+        .enable_bwe(Some(Bitrate::bps(initial as u64)))
+        .build(Instant::now());
+    // No minimum (no padding just to keep a rate up while the screen is
+    // still); probe up to the host's ceiling.
+    rtc.bwe()
+        .set_bitrate(Bitrate::ZERO, Bitrate::bps(handles.max_bitrate_bps as u64));
     let candidate =
         Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
     rtc.add_local_candidate(candidate);
@@ -202,6 +228,18 @@ pub async fn run_host(
                         }
                     }
                     // The viewer's str0m asks for a key frame (e.g. after loss).
+                    // The bandwidth estimate: hand the latest to the encoder side.
+                    Event::EgressBitrateEstimate(kind) => {
+                        let estimate = match kind {
+                            BweKind::Twcc { estimate, .. } => Some(estimate),
+                            BweKind::Remb { estimate, .. } => Some(estimate),
+                            _ => None, // BweKind is non-exhaustive
+                        };
+                        if let Some(e) = estimate {
+                            let bps = e.as_u64().min(u32::MAX as u64) as u32;
+                            handles.estimate_tx.send_replace(bps);
+                        }
+                    }
                     Event::KeyframeRequest(_) => {
                         let _ = handles.force_keyframe_tx.send(());
                     }
@@ -493,8 +531,11 @@ mod tests {
             fps: 30.0,
             encode_ms: 12.5,
             kbps: 4000,
+            target_kbps: 4500,
+            estimate_kbps: 5000,
         };
         ctrl_out_tx.send(host_stats.clone()).unwrap();
+        let (estimate_tx, mut estimate_rx) = tokio::sync::watch::channel(0u32);
         let host = tokio::spawn(run_host(
             listener,
             ip,
@@ -504,6 +545,8 @@ mod tests {
                 force_keyframe_tx: fk_tx,
                 input_tx: host_input_tx,
                 control_out_rx: ctrl_out_rx,
+                estimate_tx,
+                max_bitrate_bps: 12_000_000,
             },
         ));
 
@@ -616,6 +659,22 @@ mod tests {
         .expect("timed out waiting for NetStats with an RTT");
         let rtt = net.and_then(|n| n.rtt_ms).unwrap();
         assert!(rtt >= 0.0 && rtt < 1000.0, "implausible loopback RTT {rtt} ms");
+
+        // The host's bandwidth estimator reports an estimate (task 4.5).
+        let estimate = tokio::time::timeout(Duration::from_secs(10), async {
+            while *estimate_rx.borrow_and_update() == 0 {
+                if estimate_rx.changed().await.is_err() {
+                    return 0;
+                }
+            }
+            *estimate_rx.borrow()
+        })
+        .await
+        .expect("no bandwidth estimate from the host");
+        assert!(
+            (100_000..=100_000_000).contains(&estimate),
+            "implausible estimate {estimate} bps"
+        );
 
         host.abort();
         viewer.abort();
