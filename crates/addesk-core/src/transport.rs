@@ -115,12 +115,41 @@ impl From<str0m::RtcError> for TransportError {
     }
 }
 
-/// Installs a process-wide crypto backend once (pure-Rust, so no C build).
+/// One-time process setup for the transport: the crypto backend, and on
+/// Windows 1 ms timer resolution (see [`use_1ms_timers`]).
 fn install_crypto() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = str0m::crypto::from_feature_flags().install_process_default();
+        use_1ms_timers();
     });
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+}
+
+/// Asks Windows for 1 ms timer resolution for this process.
+///
+/// By default Windows wakes sleeping threads on a 15.6 ms tick: every short
+/// tokio sleep took ~15.9 ms on the dev laptop (`examples/timer_resolution.rs`).
+/// str0m's pacer needs wakeups every few milliseconds; on the coarse tick it
+/// sent bandwidth probes far slower than intended, the probes "measured" about
+/// 0.7 Mbps even on loopback, and the estimate collapsed to that. With 1 ms
+/// resolution the same sleeps take 2-6 ms. Real-time media apps do this (Chrome
+/// does during playback); since Windows 10 2004 it affects only this process and
+/// ends with it.
+pub fn use_1ms_timers() {
+    #[cfg(windows)]
+    {
+        // SAFETY: timeBeginPeriod takes a plain integer and has no preconditions.
+        let rc = unsafe { timeBeginPeriod(1) };
+        if rc != 0 {
+            tracing::warn!("timeBeginPeriod(1) failed ({rc}); pacing will be coarse");
+        }
+    }
 }
 
 /// Runs the host: waits for one viewer on `listener`, negotiates, then streams
@@ -256,7 +285,7 @@ pub async fn run_host(
             break;
         }
 
-        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(timeout));
+        let sleep = precise_sleep_until(timeout);
         tokio::select! {
             _ = sleep => {
                 rtc.handle_input(Input::Timeout(Instant::now()))?;
@@ -407,8 +436,37 @@ pub async fn run_viewer(
     Ok(())
 }
 
-/// UDP socket buffer size. A video frame leaves as one burst of packets (str0m
-/// does not pace without bandwidth estimation), and a full-screen key frame can
+/// Below this, the host loop does not trust an OS sleep to wake it on time.
+const SPIN_BELOW: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Waits until `deadline` more precisely than a plain sleep.
+///
+/// Even with 1 ms timers a tokio sleep wakes ~1-2 ms late, and str0m's pacer
+/// releases about one probe packet per wakeup. Probes then measure the wakeup
+/// rate (~1200 bytes per ~2 ms, about 4.8 Mbps), not the link, and the bandwidth
+/// estimate plateaus there. So the last [`SPIN_BELOW`] before a deadline is
+/// spent yielding to the runtime rather than sleeping. Yielding keeps the other
+/// `select!` branches (incoming packets, new frames) polled, and costs CPU only
+/// while deadlines are that close, i.e. while media or probes are being paced.
+async fn precise_sleep_until(deadline: Instant) {
+    // ADDESK_NO_SPIN=1 turns the spin off (for measuring what it costs).
+    static NO_SPIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_SPIN.get_or_init(|| std::env::var_os("ADDESK_NO_SPIN").is_some()) {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        return;
+    }
+    let now = Instant::now();
+    if deadline > now + SPIN_BELOW {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline - SPIN_BELOW)).await;
+    }
+    while Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// UDP socket buffer size. Without bandwidth estimation str0m sends a whole
+/// frame as one burst (the host now paces in bursts of at most 63 KB, but the
+/// large buffers stay as a safety margin), and a full-screen key frame can
 /// be several megabytes. Windows' default 64 KB receive buffer overflows on
 /// such a burst, which turns into loss, key-frame requests and multi-second
 /// stalls. 8 MB holds the largest frames.
@@ -511,6 +569,80 @@ mod tests {
             stride: w * 4,
             data,
         }
+    }
+
+    /// Regression guard for task 4.5: on loopback the bandwidth estimate must
+    /// climb well above its 8 Mbps start. With coarse wakeups (no 1 ms timers, or
+    /// no spinning before pacer deadlines) it plateaued at ~4.8 Mbps or
+    /// collapsed below 1 Mbps, because probes measured our wakeup rate rather
+    /// than the link. `--nocapture` prints the trajectory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bwe_climbs_above_its_start_on_loopback() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (fk_tx, _fk_rx) = mpsc::unbounded_channel::<()>();
+        let (input_tx, _input_rx) = mpsc::unbounded_channel::<InputEvent>();
+        let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (estimate_tx, estimate_rx) = tokio::sync::watch::channel(0u32);
+        let ceiling = 13_333_334u32;
+        let host = tokio::spawn(run_host(
+            listener,
+            ip,
+            (640, 360),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: fk_tx,
+                input_tx,
+                control_out_rx: ctrl_rx,
+                estimate_tx,
+                max_bitrate_bps: ceiling,
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctx, _crx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (_itx, irx) = mpsc::unbounded_channel::<InputEvent>();
+        let (ntx, _nrx) = mpsc::unbounded_channel::<NetStats>();
+        let viewer = tokio::spawn(run_viewer(
+            SocketAddr::new(ip, port),
+            ip,
+            ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx },
+        ));
+        tokio::spawn(async move { while vrx.recv().await.is_some() {} });
+        // ~30 fps of changing 640x360 content.
+        tokio::task::spawn_blocking(move || {
+            let mut enc = H264Encoder::new(4_000_000, 30.0).unwrap();
+            for i in 0..300u32 {
+                let mut f = solid_frame(640, 360);
+                for px in f.data.chunks_exact_mut(4).skip((i as usize * 997) % 200_000).take(20_000) {
+                    px[1] = (i * 7) as u8;
+                }
+                let e = enc.encode(&f, i == 0).unwrap();
+                if video_tx.blocking_send(e.data).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        let start = std::time::Instant::now();
+        let mut samples = Vec::new();
+        while start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            samples.push(*estimate_rx.borrow() as f64 / 1e6);
+        }
+        println!(
+            "estimate every 0.25 s (Mbps): {}",
+            samples.iter().map(|m| format!("{m:.1}")).collect::<Vec<_>>().join(" ")
+        );
+        host.abort();
+        viewer.abort();
+        let best = samples.iter().cloned().fold(0.0, f64::max);
+        assert!(
+            best >= 10.0,
+            "estimate never got above {best:.1} Mbps on loopback (start: 8 Mbps): \
+             pacing is probably limited by timer wakeups"
+        );
     }
 
     /// Host and viewer connect over loopback UDP and a real WebRTC/DTLS session;

@@ -20,6 +20,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // on scaled displays, and before any window library sets its own default.
     #[cfg(windows)]
     addesk_capture::make_process_dpi_aware();
+    // 1 ms timers before any thread starts (the transport also asks for them).
+    addesk_core::transport::use_1ms_timers();
+
+    // Diagnostics: RUST_LOG=str0m::bwe=trace (for example) prints the WebRTC
+    // stack's own reasoning to stderr. Off unless RUST_LOG is set.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    }
 
     let mode = std::env::args().nth(1).unwrap_or_else(|| "loopback".to_string());
     match mode.as_str() {
