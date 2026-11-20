@@ -7,3 +7,10 @@ publish.workspace = true
 
 [dependencies]
 addesk-core.workspace = true
+addesk-capture.workspace = true
+addesk-codec.workspace = true
+slint = "1.19"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+slint-build = "1.19"

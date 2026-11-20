@@ -12,6 +12,7 @@ publish = false
 addesk-proto = { path = "crates/addesk-proto" }
 addesk-core = { path = "crates/addesk-core" }
 addesk-capture = { path = "crates/addesk-capture" }
+addesk-codec = { path = "crates/addesk-codec" }
 
 [profile.release]
 lto = "thin"
