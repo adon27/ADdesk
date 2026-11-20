@@ -62,41 +62,64 @@ impl I420Buffer {
         let (y_plane, uv) = data.split_at_mut((width * height) as usize);
         let (u_plane, v_plane) = uv.split_at_mut((cw * ch) as usize);
 
+        // Full-range BT.601 in 16.16 fixed point. The coefficients are chosen so
+        // the results match the float formulas within rounding (and reproduce the
+        // unit-test values exactly: white -> 255/128/128, red -> 76/85/255), but
+        // the per-pixel work is now integer add/shift instead of float + round,
+        // which is several times faster. This is the hot path on the host.
+        const YR: i32 = 19595; // 0.299  * 65536
+        const YG: i32 = 38470; // 0.587  * 65536
+        const YB: i32 = 7471; //  0.114  * 65536
+        const UR: i32 = -11059; // -0.168736 * 65536
+        const UG: i32 = -21709; // -0.331264 * 65536
+        const UB: i32 = 32768; //   0.5      * 65536
+        const VR: i32 = 32768; //   0.5      * 65536
+        const VG: i32 = -27439; // -0.418688 * 65536
+        const VB: i32 = -5329; //  -0.081312 * 65536
+        const HALF: i32 = 1 << 15; // rounding for a >>16 shift
+
+        let w = width as usize;
+
         // Luma, per pixel.
         for y in 0..height as usize {
-            for x in 0..width as usize {
-                let i = y * stride + x * 4;
-                let b = frame.data[i] as f32;
-                let g = frame.data[i + 1] as f32;
-                let r = frame.data[i + 2] as f32;
-                y_plane[y * width as usize + x] =
-                    clamp_u8(0.299 * r + 0.587 * g + 0.114 * b);
+            let row = y * stride;
+            let out = y * w;
+            for x in 0..w {
+                let i = row + x * 4;
+                let b = frame.data[i] as i32;
+                let g = frame.data[i + 1] as i32;
+                let r = frame.data[i + 2] as i32;
+                y_plane[out + x] = ((YR * r + YG * g + YB * b + HALF) >> 16) as u8;
             }
         }
 
-        // Chroma, averaged over each 2x2 block.
+        // Chroma, averaged over each 2x2 block. We sum the four pixels' channels
+        // and fold the divide-by-four into the shift (>>18) and the 128 offset.
+        const CHALF: i32 = 1 << 17; // rounding for the combined >>18 shift
+        const OFFSET: i32 = 128 << 18; // the +128 chroma bias, scaled for >>18
+        let cw_us = cw as usize;
         for cy in 0..ch as usize {
-            for cx in 0..cw as usize {
-                let mut rs = 0.0;
-                let mut gs = 0.0;
-                let mut bs = 0.0;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let px = cx * 2 + dx;
-                        let py = cy * 2 + dy;
-                        let i = py * stride + px * 4;
-                        bs += frame.data[i] as f32;
-                        gs += frame.data[i + 1] as f32;
-                        rs += frame.data[i + 2] as f32;
-                    }
-                }
-                let r = rs / 4.0;
-                let g = gs / 4.0;
-                let b = bs / 4.0;
-                u_plane[cy * cw as usize + cx] =
-                    clamp_u8(-0.168736 * r - 0.331264 * g + 0.5 * b + 128.0);
-                v_plane[cy * cw as usize + cx] =
-                    clamp_u8(0.5 * r - 0.418688 * g - 0.081312 * b + 128.0);
+            let row0 = (cy * 2) * stride;
+            let row1 = row0 + stride;
+            for cx in 0..cw_us {
+                let i0 = row0 + cx * 2 * 4;
+                let i1 = row1 + cx * 2 * 4;
+                let b4 = frame.data[i0] as i32
+                    + frame.data[i0 + 4] as i32
+                    + frame.data[i1] as i32
+                    + frame.data[i1 + 4] as i32;
+                let g4 = frame.data[i0 + 1] as i32
+                    + frame.data[i0 + 5] as i32
+                    + frame.data[i1 + 1] as i32
+                    + frame.data[i1 + 5] as i32;
+                let r4 = frame.data[i0 + 2] as i32
+                    + frame.data[i0 + 6] as i32
+                    + frame.data[i1 + 2] as i32
+                    + frame.data[i1 + 6] as i32;
+                let u = (UR * r4 + UG * g4 + UB * b4 + OFFSET + CHALF) >> 18;
+                let v = (VR * r4 + VG * g4 + VB * b4 + OFFSET + CHALF) >> 18;
+                u_plane[cy * cw_us + cx] = u.clamp(0, 255) as u8;
+                v_plane[cy * cw_us + cx] = v.clamp(0, 255) as u8;
             }
         }
 
