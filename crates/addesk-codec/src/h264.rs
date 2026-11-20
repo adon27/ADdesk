@@ -65,13 +65,19 @@ impl H264Encoder {
     /// Creates an encoder at the given target bitrate (bits per second) and
     /// maximum frame rate.
     pub fn new(target_bitrate_bps: u32, max_fps: f32) -> Result<Self, CodecError> {
+        Self::with_threads(target_bitrate_bps, max_fps, 1)
+    }
+
+    /// Like [`new`](Self::new), with OpenH264's own worker threads (`0` lets
+    /// OpenH264 decide). More threads split each frame into slices.
+    pub fn with_threads(target_bitrate_bps: u32, max_fps: f32, threads: u16) -> Result<Self, CodecError> {
         let config = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .set_bitrate_bps(target_bitrate_bps)
             .max_frame_rate(max_fps)
             .enable_skip_frame(false)
-            .set_multiple_thread_idc(1);
+            .set_multiple_thread_idc(threads);
         let inner = Encoder::with_api_config(OpenH264API::from_source(), config)?;
         Ok(Self { inner })
     }
