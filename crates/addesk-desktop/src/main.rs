@@ -24,6 +24,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "loopback-snapshot.png".to_string());
             run_snapshot(&path)
         }
+        "host" => run_host_app(),
+        "view" => {
+            let Some(ip_arg) = std::env::args().nth(2) else {
+                eprintln!("usage: addesk-desktop view <host-ip>");
+                std::process::exit(2);
+            };
+            let ip: std::net::IpAddr = match ip_arg.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    eprintln!("not a valid IP address: {ip_arg}");
+                    std::process::exit(2);
+                }
+            };
+            run_view_app(ip)
+        }
+        "view-snapshot" => {
+            // Connect as a viewer, save the first decoded frame to a PNG, exit.
+            // Headless proof that the host->WebRTC->viewer path delivers a real
+            // picture, without needing a visible window.
+            let Some(ip_arg) = std::env::args().nth(2) else {
+                eprintln!("usage: addesk-desktop view-snapshot <host-ip> [path]");
+                std::process::exit(2);
+            };
+            let ip: std::net::IpAddr = match ip_arg.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    eprintln!("not a valid IP address: {ip_arg}");
+                    std::process::exit(2);
+                }
+            };
+            let path = std::env::args()
+                .nth(3)
+                .unwrap_or_else(|| "view-snapshot.png".to_string());
+            run_view_snapshot(ip, &path)
+        }
         "info" => {
             println!(
                 "ADdesk {} (protocol {})",
@@ -33,10 +68,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         other => {
-            eprintln!("unknown mode `{other}`. try: loopback | snapshot [path] | info");
+            eprintln!(
+                "unknown mode `{other}`. try: loopback | host | view <ip> | snapshot [path] | info"
+            );
             std::process::exit(2);
         }
     }
+}
+
+/// The fixed TCP port the host listens on for signaling in phase 1.
+const SIGNALING_PORT: u16 = 9000;
+
+/// Best-effort discovery of this machine's primary LAN IPv4 address. Opens a UDP
+/// socket "towards" a public address (no packet is sent) and reads back the
+/// local address the OS would route from. Falls back to loopback.
+fn local_ipv4() -> std::net::IpAddr {
+    use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip();
+            }
+        }
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
 #[cfg(windows)]
@@ -235,6 +290,300 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Host: share this screen over the LAN (headless console).
+// ---------------------------------------------------------------------------
+
+/// Runs the host: captures and encodes the screen, and serves one viewer over
+/// WebRTC. Capture/encode runs on a dedicated thread; the transport runs on a
+/// tokio runtime on this thread.
+#[cfg(windows)]
+fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
+    use addesk_capture::{CaptureError, DxgiCapturer, ScreenCapturer};
+    use addesk_core::transport::{run_host, HostHandles};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let ip = local_ipv4();
+
+    // Open the capturer and learn the screen size (the first frame is blank but
+    // its dimensions are correct; it is consumed here, so the capture thread
+    // starts on real frames).
+    let mut capturer = DxgiCapturer::new()?;
+    let (width, height) = loop {
+        match capturer.next_frame(Duration::from_millis(500)) {
+            Ok(f) => break (f.width, f.height),
+            Err(CaptureError::Timeout) => continue,
+            Err(CaptureError::AccessLost) => capturer = DxgiCapturer::new()?,
+            Err(e) => return Err(e.into()),
+        }
+    };
+
+    println!("ADdesk host: sharing a {width}x{height} screen");
+    println!("ADdesk host: on the other PC run:  addesk-desktop view {ip}");
+    println!("ADdesk host: waiting for a viewer on {ip}:{SIGNALING_PORT} ...");
+
+    // Encoded frames flow capture-thread -> transport; key-frame requests flow
+    // transport -> capture-thread.
+    let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(4);
+    let (force_key_tx, force_key_rx) = mpsc::unbounded_channel::<()>();
+
+    std::thread::Builder::new()
+        .name("capture-encode".to_string())
+        .spawn(move || {
+            if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx) {
+                eprintln!("capture/encode stopped: {e}");
+            }
+        })?;
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT)).await?;
+        run_host(
+            listener,
+            ip,
+            (width, height),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: force_key_tx,
+            },
+        )
+        .await
+    })?;
+
+    println!("ADdesk host: session ended");
+    Ok(())
+}
+
+/// Captures and encodes frames, sending encoded H.264 to the transport. Blocks
+/// on the bounded channel when the viewer is not yet draining, which naturally
+/// paces capture to the link.
+#[cfg(windows)]
+fn capture_encode_loop(
+    mut capturer: addesk_capture::DxgiCapturer,
+    video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    mut force_key_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use addesk_capture::{CaptureError, DxgiCapturer, ScreenCapturer};
+    use addesk_codec::{H264Encoder, VideoEncoder};
+    use std::time::Duration;
+
+    let mut encoder = H264Encoder::new(12_000_000, 60.0)?;
+    let mut need_key = true;
+
+    loop {
+        // Honour any pending key-frame requests from the viewer.
+        while force_key_rx.try_recv().is_ok() {
+            need_key = true;
+        }
+
+        match capturer.next_frame(Duration::from_millis(100)) {
+            Ok(frame) => {
+                let encoded = encoder.encode(&frame, need_key)?;
+                need_key = false;
+                // blocking_send waits if the viewer is behind; Err means the
+                // transport dropped the receiver (session ended).
+                if video_tx.blocking_send(encoded.data).is_err() {
+                    break;
+                }
+            }
+            Err(CaptureError::Timeout) => continue, // screen unchanged
+            Err(CaptureError::AccessLost) => {
+                capturer = DxgiCapturer::new()?;
+                need_key = true;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Viewer: show a remote host's screen.
+// ---------------------------------------------------------------------------
+
+/// Runs the viewer: connects to a host, and displays the decoded remote screen
+/// in a Slint window. The transport runs on a tokio runtime on one thread; a
+/// decode thread turns received frames into images for the UI.
+#[cfg(windows)]
+fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+    use addesk_core::transport::{run_viewer, ViewerHandles};
+    use tokio::sync::mpsc;
+
+    let ui = MainWindow::new()?;
+    ui.set_stats(format!("connecting to {host_ip} ...").into());
+    let weak = ui.as_weak();
+    let local_ip = local_ipv4();
+
+    let (video_tx, video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+
+    // Decode + display thread.
+    std::thread::Builder::new()
+        .name("decode-display".to_string())
+        .spawn(move || decode_display_loop(video_rx, control_rx, weak))?;
+
+    // Transport thread (tokio).
+    let weak_err = ui.as_weak();
+    std::thread::Builder::new()
+        .name("viewer-transport".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("viewer: runtime: {e}");
+                    return;
+                }
+            };
+            let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
+            if let Err(e) = rt.block_on(run_viewer(
+                addr,
+                local_ip,
+                ViewerHandles {
+                    video_tx,
+                    control_tx,
+                },
+            )) {
+                let msg = format!("connection ended: {e}");
+                eprintln!("viewer: {msg}");
+                let _ = weak_err.upgrade_in_event_loop(move |ui| ui.set_stats(msg.into()));
+            }
+        })?;
+
+    ui.run()?;
+    Ok(())
+}
+
+/// Receives encoded frames, decodes them, and posts images to the UI thread.
+#[cfg(windows)]
+fn decode_display_loop(
+    mut video_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    mut control_rx: tokio::sync::mpsc::UnboundedReceiver<addesk_core::proto::ControlMessage>,
+    weak: slint::Weak<MainWindow>,
+) {
+    use addesk_codec::{H264Decoder, VideoDecoder};
+    use addesk_core::proto::ControlMessage;
+
+    let mut decoder = match H264Decoder::new() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("viewer: decoder: {e}");
+            return;
+        }
+    };
+    let mut stats = String::from("connected");
+
+    while let Some(data) = video_rx.blocking_recv() {
+        // Fold in any control updates (e.g. the remote screen size).
+        while let Ok(msg) = control_rx.try_recv() {
+            if let ControlMessage::ScreenInfo { width, height } = msg {
+                stats = format!("remote {width}x{height}");
+            }
+        }
+
+        match decoder.decode(&data) {
+            Ok(Some(frame)) => {
+                let buf = bgra_frame_to_rgba_buffer(&frame);
+                let line = stats.clone();
+                if weak
+                    .upgrade_in_event_loop(move |ui| {
+                        ui.set_frame(slint::Image::from_rgba8(buf));
+                        ui.set_stats(line.into());
+                    })
+                    .is_err()
+                {
+                    break; // window closed
+                }
+            }
+            Ok(None) => {} // decoder needs more data
+            Err(e) => eprintln!("viewer: decode: {e}"),
+        }
+    }
+}
+
+/// Connects as a viewer, decodes the first received frame, writes it to `path`
+/// and returns. Used to verify the host->viewer path end to end without a window.
+#[cfg(windows)]
+fn run_view_snapshot(
+    host_ip: std::net::IpAddr,
+    path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use addesk_codec::{H264Decoder, VideoDecoder};
+    use addesk_core::transport::{run_viewer, ViewerHandles};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let local_ip = local_ipv4();
+    let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (control_tx, _control_rx) = mpsc::unbounded_channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(u32, u32)>();
+
+    // Decode thread: save the first decodable frame, then signal done.
+    let path_owned = path.to_string();
+    std::thread::spawn(move || {
+        let mut decoder = match H264Decoder::new() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("view-snapshot: decoder: {e}");
+                return;
+            }
+        };
+        while let Some(data) = video_rx.blocking_recv() {
+            match decoder.decode(&data) {
+                Ok(Some(frame)) => {
+                    let buf = bgra_frame_to_rgba_buffer(&frame);
+                    if let Err(e) = image::save_buffer(
+                        &path_owned,
+                        buf.as_bytes(),
+                        frame.width,
+                        frame.height,
+                        image::ExtendedColorType::Rgba8,
+                    ) {
+                        eprintln!("view-snapshot: save: {e}");
+                        return;
+                    }
+                    let _ = done_tx.send((frame.width, frame.height));
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("view-snapshot: decode: {e}"),
+            }
+        }
+    });
+
+    // Transport thread: run the viewer until we have our frame (or we exit).
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("view-snapshot: runtime: {e}");
+                return;
+            }
+        };
+        let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
+        let _ = rt.block_on(run_viewer(
+            addr,
+            local_ip,
+            ViewerHandles {
+                video_tx,
+                control_tx,
+            },
+        ));
+    });
+
+    match done_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok((w, h)) => {
+            println!("view-snapshot: saved {w}x{h} decoded frame to {path}");
+            Ok(())
+        }
+        Err(_) => {
+            eprintln!("view-snapshot: no frame received within 15s");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn run_loopback_app() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("loopback needs the Windows DXGI capturer; not available on this platform yet");
@@ -242,7 +591,30 @@ fn run_loopback_app() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(windows))]
+fn run_view_snapshot(
+    _host_ip: std::net::IpAddr,
+    _path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("view-snapshot is Windows-only in phase 1");
+    std::process::exit(1);
+}
+
+#[cfg(not(windows))]
 fn run_snapshot(_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("snapshot needs the Windows DXGI capturer; not available on this platform yet");
+    std::process::exit(1);
+}
+
+#[cfg(not(windows))]
+fn run_host_app() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("host needs the Windows DXGI capturer; not available on this platform yet");
+    std::process::exit(1);
+}
+
+#[cfg(not(windows))]
+fn run_view_app(_host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+    // The viewer could run on other platforms later; it needs no capturer, only
+    // a decoder and a window. Gated for now to keep phase 1 Windows-only.
+    eprintln!("view is Windows-only in phase 1");
     std::process::exit(1);
 }

@@ -164,6 +164,7 @@ dependencies = [
  "image",
  "slint",
  "slint-build",
+ "tokio",
 ]
 
 [[package]]
