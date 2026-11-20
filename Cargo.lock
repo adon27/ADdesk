@@ -179,6 +179,7 @@ name = "addesk-input"
 version = "0.0.1"
 dependencies = [
  "addesk-proto",
+ "windows 0.58.0",
 ]
 
 [[package]]

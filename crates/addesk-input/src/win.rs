@@ -1,0 +1,210 @@
+//! Windows input injection with `SendInput`.
+//!
+//! Keys are injected by scan code (layout independent); mouse moves are absolute
+//! (a fraction of the primary screen). The injector tracks which keys and
+//! buttons are currently held so they can all be released on disconnect — so a
+//! dropped session never leaves a key stuck down on the host.
+
+use std::collections::HashSet;
+
+use addesk_proto::{InputEvent, MouseButton};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+    MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+};
+
+use crate::scancode::hid_to_scancode;
+use crate::InputInjector;
+
+/// One wheel notch in Windows units.
+const WHEEL_DELTA: i32 = 120;
+
+/// Errors from the Windows injector.
+#[derive(Debug)]
+pub enum InjectError {
+    /// No scan code is known for this HID usage code.
+    UnmappedKey(u16),
+    /// `SendInput` rejected the event (for example, blocked by the OS).
+    SendInputBlocked,
+}
+
+impl std::fmt::Display for InjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InjectError::UnmappedKey(h) => write!(f, "no scan code for HID usage {h:#x}"),
+            InjectError::SendInputBlocked => write!(f, "SendInput was blocked"),
+        }
+    }
+}
+
+impl std::error::Error for InjectError {}
+
+/// Maps a 0.0..=1.0 fraction to the 0..65535 absolute-coordinate range that
+/// `SendInput` uses for the primary monitor.
+pub fn fraction_to_absolute(f: f32) -> i32 {
+    (f.clamp(0.0, 1.0) * 65535.0).round() as i32
+}
+
+/// Injects input on Windows via `SendInput`.
+#[derive(Default)]
+pub struct WinInjector {
+    held_keys: HashSet<u16>,       // HID usage codes currently pressed
+    held_buttons: HashSet<MouseButton>,
+}
+
+impl WinInjector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Releases every key and button still held. Call this on disconnect.
+    pub fn release_all(&mut self) {
+        let keys: Vec<u16> = self.held_keys.drain().collect();
+        for hid in keys {
+            let _ = self.send_key(hid, false);
+        }
+        let buttons: Vec<MouseButton> = self.held_buttons.drain().collect();
+        for button in buttons {
+            let _ = self.send_button(button, false);
+        }
+    }
+
+    fn send(input: INPUT) -> Result<(), InjectError> {
+        let n = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(InjectError::SendInputBlocked)
+        }
+    }
+
+    fn send_key(&self, hid: u16, pressed: bool) -> Result<(), InjectError> {
+        let sc = hid_to_scancode(hid).ok_or(InjectError::UnmappedKey(hid))?;
+        let mut flags = KEYEVENTF_SCANCODE;
+        if sc.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: sc.code,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        Self::send(input)
+    }
+
+    fn send_button(&self, button: MouseButton, pressed: bool) -> Result<(), InjectError> {
+        let flags = match (button, pressed) {
+            (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+            (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+        };
+        Self::send(mouse_input(0, 0, 0, flags))
+    }
+}
+
+/// Builds a mouse `INPUT`.
+fn mouse_input(dx: i32, dy: i32, mouse_data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+impl InputInjector for WinInjector {
+    type Error = InjectError;
+
+    fn inject(&mut self, event: InputEvent) -> Result<(), InjectError> {
+        match event {
+            InputEvent::MouseMove { x, y } => {
+                let input = mouse_input(
+                    fraction_to_absolute(x),
+                    fraction_to_absolute(y),
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                );
+                WinInjector::send(input)
+            }
+            InputEvent::MouseButton { button, pressed } => {
+                self.send_button(button, pressed)?;
+                if pressed {
+                    self.held_buttons.insert(button);
+                } else {
+                    self.held_buttons.remove(&button);
+                }
+                Ok(())
+            }
+            InputEvent::MouseWheel { dx, dy } => {
+                if dy != 0 {
+                    WinInjector::send(mouse_input(0, 0, dy * WHEEL_DELTA, MOUSEEVENTF_WHEEL))?;
+                }
+                if dx != 0 {
+                    WinInjector::send(mouse_input(0, 0, dx * WHEEL_DELTA, MOUSEEVENTF_HWHEEL))?;
+                }
+                Ok(())
+            }
+            InputEvent::Key { hid_usage, pressed } => {
+                self.send_key(hid_usage, pressed)?;
+                if pressed {
+                    self.held_keys.insert(hid_usage);
+                } else {
+                    self.held_keys.remove(&hid_usage);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fraction_maps_across_the_full_range() {
+        assert_eq!(fraction_to_absolute(0.0), 0);
+        assert_eq!(fraction_to_absolute(1.0), 65535);
+        assert_eq!(fraction_to_absolute(0.5), 32768);
+        // Out-of-range fractions are clamped.
+        assert_eq!(fraction_to_absolute(-1.0), 0);
+        assert_eq!(fraction_to_absolute(2.0), 65535);
+    }
+
+    #[test]
+    fn tracks_and_releases_held_keys_and_buttons() {
+        // We don't call SendInput here (no inject): just check the bookkeeping
+        // that drives release_all stays correct.
+        let mut inj = WinInjector::new();
+        inj.held_keys.insert(0x04);
+        inj.held_buttons.insert(MouseButton::Left);
+        assert_eq!(inj.held_keys.len(), 1);
+        assert_eq!(inj.held_buttons.len(), 1);
+        inj.release_all();
+        assert!(inj.held_keys.is_empty());
+        assert!(inj.held_buttons.is_empty());
+    }
+}

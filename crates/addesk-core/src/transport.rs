@@ -29,7 +29,7 @@ use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
-use addesk_proto::{wire, ControlMessage, PROTOCOL_VERSION};
+use addesk_proto::{wire, ControlMessage, InputEvent, PROTOCOL_VERSION};
 
 /// Handles the host side uses to talk to the rest of the app.
 pub struct HostHandles {
@@ -38,6 +38,8 @@ pub struct HostHandles {
     /// Pulsed when the viewer needs a fresh key frame; the capture loop should
     /// make its next encoded frame an IDR.
     pub force_keyframe_tx: mpsc::UnboundedSender<()>,
+    /// Input events received from the viewer, to inject on this machine.
+    pub input_tx: mpsc::UnboundedSender<InputEvent>,
 }
 
 /// Handles the viewer side uses to talk to the rest of the app.
@@ -46,6 +48,8 @@ pub struct ViewerHandles {
     pub video_tx: mpsc::UnboundedSender<Vec<u8>>,
     /// Control messages received from the host (for example `ScreenInfo`).
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
+    /// Input events to send to the host (mouse and keyboard).
+    pub input_rx: mpsc::UnboundedReceiver<InputEvent>,
 }
 
 /// A transport error.
@@ -115,9 +119,11 @@ pub async fn run_host(
         Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
     rtc.add_local_candidate(candidate);
 
-    // Offer: a reliable control channel plus a send-only H.264 track.
+    // Offer: a reliable control channel, a reliable input channel, and a
+    // send-only H.264 track.
     let mut change = rtc.sdp_api();
-    let cid = change.add_channel("control".to_string());
+    let control_cid = change.add_channel("control".to_string());
+    let input_cid = change.add_channel("input".to_string());
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
     let (offer, pending) = change.apply().ok_or(TransportError::NoChanges)?;
 
@@ -145,28 +151,33 @@ pub async fn run_host(
                         connected = true;
                         tracing::info!("host: connected");
                     }
-                    Event::ChannelOpen(id, _) if id == cid => {
+                    Event::ChannelOpen(id, _) if id == control_cid => {
                         send_control(
                             &mut rtc,
-                            cid,
+                            control_cid,
                             &ControlMessage::Hello {
                                 protocol_version: PROTOCOL_VERSION,
                             },
                         );
                         send_control(
                             &mut rtc,
-                            cid,
+                            control_cid,
                             &ControlMessage::ScreenInfo {
                                 width: screen_size.0,
                                 height: screen_size.1,
                             },
                         );
                     }
-                    Event::ChannelData(d) => {
+                    Event::ChannelData(d) if d.id == control_cid => {
                         if let Ok(ControlMessage::RequestKeyFrame) =
                             wire::decode::<ControlMessage>(&d.data)
                         {
                             let _ = handles.force_keyframe_tx.send(());
+                        }
+                    }
+                    Event::ChannelData(d) if d.id == input_cid => {
+                        if let Ok(event) = wire::decode::<InputEvent>(&d.data) {
+                            let _ = handles.input_tx.send(event);
                         }
                     }
                     // The viewer's str0m asks for a key frame (e.g. after loss).
@@ -222,7 +233,7 @@ pub async fn run_host(
 pub async fn run_viewer(
     host_addr: SocketAddr,
     local_ip: IpAddr,
-    handles: ViewerHandles,
+    mut handles: ViewerHandles,
 ) -> Result<(), TransportError> {
     install_crypto();
 
@@ -247,6 +258,8 @@ pub async fn run_viewer(
     tracing::info!("viewer: negotiated; waiting for video");
 
     let mut video_mid: Option<Mid> = None;
+    // The input channel's id, learned when the host opens it.
+    let mut input_cid: Option<ChannelId> = None;
     let mut buf = vec![0u8; 2000];
 
     loop {
@@ -258,6 +271,7 @@ pub async fn run_viewer(
                 }
                 Output::Event(event) => match event {
                     Event::Connected => tracing::info!("viewer: connected"),
+                    Event::ChannelOpen(id, label) if label == "input" => input_cid = Some(id),
                     Event::MediaAdded(m) => video_mid = Some(m.mid),
                     Event::MediaData(d) => {
                         // A gap means the last frame was incomplete: ask for a
@@ -302,6 +316,12 @@ pub async fn run_viewer(
                     ))?;
                 }
             }
+            maybe = handles.input_rx.recv(), if input_cid.is_some() => {
+                match maybe {
+                    Some(event) => send_input(&mut rtc, input_cid.unwrap(), &event),
+                    None => return Ok(()), // viewer closed its input source
+                }
+            }
         }
     }
     Ok(())
@@ -326,6 +346,15 @@ fn write_video(rtc: &mut Rtc, mid: Mid, start: Instant, data: Vec<u8>) {
 /// Sends a control message on the reliable data channel, if it is open.
 fn send_control(rtc: &mut Rtc, cid: ChannelId, msg: &ControlMessage) {
     if let Ok(bytes) = wire::encode(msg) {
+        if let Some(mut channel) = rtc.channel(cid) {
+            let _ = channel.write(true, &bytes);
+        }
+    }
+}
+
+/// Sends an input event on the input data channel, if it is open.
+fn send_input(rtc: &mut Rtc, cid: ChannelId, event: &InputEvent) {
+    if let Ok(bytes) = wire::encode(event) {
         if let Some(mut channel) = rtc.channel(cid) {
             let _ = channel.write(true, &bytes);
         }
@@ -391,6 +420,7 @@ mod tests {
         // Host side.
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
         let (fk_tx, _fk_rx) = mpsc::unbounded_channel::<()>();
+        let (host_input_tx, mut host_input_rx) = mpsc::unbounded_channel::<InputEvent>();
         let host = tokio::spawn(run_host(
             listener,
             ip,
@@ -398,18 +428,21 @@ mod tests {
             HostHandles {
                 video_rx,
                 force_keyframe_tx: fk_tx,
+                input_tx: host_input_tx,
             },
         ));
 
         // Viewer side.
         let (recv_video_tx, mut recv_video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (recv_ctrl_tx, mut recv_ctrl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (send_input_tx, send_input_rx) = mpsc::unbounded_channel::<InputEvent>();
         let viewer = tokio::spawn(run_viewer(
             SocketAddr::new(ip, port),
             ip,
             ViewerHandles {
                 video_tx: recv_video_tx,
                 control_tx: recv_ctrl_tx,
+                input_rx: send_input_rx,
             },
         ));
 
@@ -450,6 +483,25 @@ mod tests {
             frame.map(|f| !f.is_empty()).unwrap_or(false),
             "viewer received no video data"
         );
+
+        // Input flows the other way: the viewer sends an event, the host gets it.
+        let sent = InputEvent::Key {
+            hid_usage: 0x04, // 'a'
+            pressed: true,
+        };
+        // Send a few times; the input channel may still be opening on the first.
+        tokio::spawn(async move {
+            for _ in 0..20 {
+                if send_input_tx.send(sent).is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let got = tokio::time::timeout(Duration::from_secs(10), host_input_rx.recv())
+            .await
+            .expect("timed out waiting for input event at the host");
+        assert_eq!(got, Some(sent), "host received the wrong input event");
 
         host.abort();
         viewer.abort();

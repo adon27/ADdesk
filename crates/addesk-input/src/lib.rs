@@ -1,5 +1,13 @@
 //! Mouse and keyboard injection on the host. One backend per platform.
 
+pub mod scancode;
+
+#[cfg(windows)]
+pub mod win;
+
+#[cfg(windows)]
+pub use win::WinInjector;
+
 use addesk_proto::InputEvent;
 
 pub trait InputInjector {
