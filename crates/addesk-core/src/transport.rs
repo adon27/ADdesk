@@ -27,6 +27,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::auth::{AuthEvent, DtlsFingerprint, HostAuth, HostPake, PendingAttempt, SessionFingerprints, ViewerPake};
+use crate::nat::{self, CandidatePolicy, Gatherer, Outgoing, Received};
 use crate::signal::{PeerMessage, SignalLink};
 
 use str0m::change::{SdpAnswer, SdpOffer};
@@ -194,6 +195,63 @@ fn trickle_local(rtc: &mut Rtc, signal: &SignalLink, candidate: Candidate) {
     }
 }
 
+/// Sends one datagram str0m produced: directly, or through the TURN relay
+/// when it is from the relay address.
+async fn send_out(udp: &UdpSocket, gatherer: &mut Gatherer, t: str0m::net::Transmit) -> std::io::Result<()> {
+    match gatherer.outgoing(t.source, t.destination, &t.contents, Instant::now()) {
+        Outgoing::Direct => {
+            udp.send_to(&t.contents, t.destination).await?;
+        }
+        Outgoing::ViaTurn { server, data } => {
+            if let Err(e) = udp.send_to(&data, server).await {
+                tracing::debug!("turn: send to {server} failed: {e}");
+            }
+        }
+        Outgoing::Drop => {}
+    }
+    Ok(())
+}
+
+/// Lets the gatherer make progress: sends its STUN and TURN messages, adds
+/// and trickles the candidates it found, and says `end_of_candidates` once
+/// it is done. A mutation of the `Rtc`, so it runs before the output drain.
+async fn pump_gatherer(
+    udp: &UdpSocket,
+    gatherer: &mut Gatherer,
+    rtc: &mut Rtc,
+    signal: &SignalLink,
+    end_sent: &mut bool,
+) {
+    while let Some((to, data)) = gatherer.poll_transmit() {
+        if let Err(e) = udp.send_to(&data, to).await {
+            tracing::debug!("gatherer: send to {to} failed: {e}");
+        }
+    }
+    while let Some(c) = gatherer.poll_candidate() {
+        tracing::info!("local candidate: {}", c.to_sdp_string());
+        trickle_local(rtc, signal, c);
+    }
+    if !*end_sent && gatherer.is_done() {
+        let _ = signal.tx.send(PeerMessage::EndOfCandidates);
+        *end_sent = true;
+    }
+}
+
+/// Hands a received datagram to the gatherer (STUN answers, TURN) or str0m.
+fn deliver(rtc: &mut Rtc, gatherer: &mut Gatherer, local: SocketAddr, source: SocketAddr, data: &[u8]) -> Result<(), str0m::RtcError> {
+    let now = Instant::now();
+    let (source, destination, data) = match gatherer.receive(source, data, now) {
+        Received::Consumed => return Ok(()),
+        // From a peer through our relay: as if it had arrived at the relay address.
+        Received::Relayed { peer, relay, data } => (peer, relay, std::borrow::Cow::Owned(data)),
+        Received::NotOurs => (source, local, std::borrow::Cow::Borrowed(data)),
+    };
+    match (&*data).try_into() {
+        Ok(contents) => rtc.handle_input(Input::Receive(now, Receive { proto: Protocol::Udp, source, destination, contents })),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Parses a trickled candidate; bad ones are logged and dropped.
 fn parse_remote_candidate(text: &str) -> Option<Candidate> {
     match Candidate::from_sdp_string(text) {
@@ -310,11 +368,17 @@ pub async fn run_host(
     let sent = signal.tx.send(PeerMessage::Offer { sdp: offer.to_sdp_string(), ice_restart: false });
     sent.map_err(|_| TransportError::SignalingClosed)?;
 
-    // Trickle ICE: candidates go out after the offer, one message each.
-    let candidate =
-        Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
-    trickle_local(&mut rtc, &signal, candidate);
-    let _ = signal.tx.send(PeerMessage::EndOfCandidates);
+    // Trickle ICE: candidates go out after the offer, one message each. The
+    // host candidate at once; server-reflexive and relayed ones as the
+    // gatherer finds them.
+    if signal.policy == CandidatePolicy::All {
+        let candidate =
+            Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
+        trickle_local(&mut rtc, &signal, candidate);
+    }
+    let servers = nat::resolve(&signal.ice_servers, udp_addr).await;
+    let mut gatherer = Gatherer::new(udp_addr, &servers, signal.policy, Instant::now());
+    let mut end_sent = false;
 
     // Until the answer arrives, the offer is pending and remote candidates wait.
     let mut pending = Some(pending);
@@ -335,13 +399,12 @@ pub async fn run_host(
     let mut closing: Option<Instant> = None;
 
     loop {
+        pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent).await;
         // Drain all pending output, then stop at the next timeout.
         let timeout = loop {
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
-                Output::Transmit(t) => {
-                    udp.send_to(&t.contents, t.destination).await?;
-                }
+                Output::Transmit(t) => send_out(&udp, &mut gatherer, t).await?,
                 Output::Event(event) => match event {
                     Event::Connected => {
                         connected = true;
@@ -500,15 +563,19 @@ pub async fn run_host(
             return Err(TransportError::AuthFailed);
         }
 
-        // Also wake for the connect and auth deadlines and the linger.
+        // Also wake for the connect and auth deadlines, the linger and the
+        // gatherer (STUN retries, TURN refreshes).
         let mut wake = timeout;
-        for t in [(!connected).then_some(deadline), auth_deadline, closing].into_iter().flatten() {
+        let deadlines = [(!connected).then_some(deadline), auth_deadline, closing, gatherer.next_timeout(now)];
+        for t in deadlines.into_iter().flatten() {
             wake = wake.min(t);
         }
         let sleep = precise_sleep_until(wake);
         tokio::select! {
             _ = sleep => {
-                rtc.handle_input(Input::Timeout(Instant::now()))?;
+                let now = Instant::now();
+                gatherer.handle_timeout(now);
+                rtc.handle_input(Input::Timeout(now))?;
             }
             msg = signal.rx.recv(), if signal_open => match msg {
                 None => {
@@ -525,6 +592,7 @@ pub async fn run_host(
                         rtc.sdp_api().accept_answer(p, answer)?;
                         tracing::info!("host: negotiated; waiting for connection");
                         for c in early_candidates.drain(..) {
+                            gatherer.permit(c.addr().ip(), Instant::now());
                             rtc.add_remote_candidate(c);
                         }
                     }
@@ -532,9 +600,11 @@ pub async fn run_host(
                 },
                 Some(PeerMessage::Candidate { candidate }) => {
                     if let Some(c) = parse_remote_candidate(&candidate) {
+                        tracing::info!("host: remote candidate {}", c.to_sdp_string());
                         if pending.is_some() {
                             early_candidates.push(c);
                         } else {
+                            gatherer.permit(c.addr().ip(), Instant::now());
                             rtc.add_remote_candidate(c);
                         }
                     }
@@ -544,13 +614,7 @@ pub async fn run_host(
             },
             r = udp.recv_from(&mut buf) => {
                 let Some((n, source)) = udp_received(r)? else { continue };
-                let destination = udp.local_addr()?;
-                if let Ok(contents) = (&buf[..n]).try_into() {
-                    rtc.handle_input(Input::Receive(
-                        Instant::now(),
-                        Receive { proto: Protocol::Udp, source, destination, contents },
-                    ))?;
-                }
+                deliver(&mut rtc, &mut gatherer, udp_addr, source, &buf[..n])?;
             }
             Some(msg) = handles.control_out_rx.recv(), if control_open && authed => {
                 send_control(&mut rtc, control_cid, &msg);
@@ -614,14 +678,20 @@ pub async fn run_viewer(
         .map_err(|e| TransportError::Sdp(e.to_string()))?;
     let sent = signal.tx.send(PeerMessage::Answer { sdp: answer.to_sdp_string() });
     sent.map_err(|_| TransportError::SignalingClosed)?;
+    // Trickle ICE: our candidates follow the answer, the host one at once and
+    // the gathered ones as they are found.
+    if signal.policy == CandidatePolicy::All {
+        let candidate =
+            Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
+        trickle_local(&mut rtc, &signal, candidate);
+    }
+    let servers = nat::resolve(&signal.ice_servers, udp_addr).await;
+    let mut gatherer = Gatherer::new(udp_addr, &servers, signal.policy, Instant::now());
+    let mut end_sent = false;
     for c in early_candidates {
+        gatherer.permit(c.addr().ip(), Instant::now());
         rtc.add_remote_candidate(c);
     }
-    // Trickle ICE: our candidates follow the answer.
-    let candidate =
-        Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
-    trickle_local(&mut rtc, &signal, candidate);
-    let _ = signal.tx.send(PeerMessage::EndOfCandidates);
     tracing::info!("viewer: negotiated; waiting for video");
     let mut signal_open = true;
     let mut connected = false;
@@ -644,12 +714,11 @@ pub async fn run_viewer(
     let mut closing: Option<(Instant, TransportError)> = None;
 
     loop {
+        pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent).await;
         let timeout = loop {
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
-                Output::Transmit(t) => {
-                    udp.send_to(&t.contents, t.destination).await?;
-                }
+                Output::Transmit(t) => send_out(&udp, &mut gatherer, t).await?,
                 Output::Event(event) => match event {
                     Event::Connected => {
                         connected = true;
@@ -772,16 +841,17 @@ pub async fn run_viewer(
             return Err(TransportError::AuthFailed);
         }
         let mut wake = timeout;
-        for t in [(!connected).then_some(deadline), auth_deadline, closing.as_ref().map(|c| c.0)]
-            .into_iter()
-            .flatten()
-        {
+        let deadlines =
+            [(!connected).then_some(deadline), auth_deadline, closing.as_ref().map(|c| c.0), gatherer.next_timeout(now)];
+        for t in deadlines.into_iter().flatten() {
             wake = wake.min(t);
         }
         let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(wake));
         tokio::select! {
             _ = sleep => {
-                rtc.handle_input(Input::Timeout(Instant::now()))?;
+                let now = Instant::now();
+                gatherer.handle_timeout(now);
+                rtc.handle_input(Input::Timeout(now))?;
             }
             msg = signal.rx.recv(), if signal_open => match msg {
                 None => {
@@ -793,6 +863,8 @@ pub async fn run_viewer(
                 }
                 Some(PeerMessage::Candidate { candidate }) => {
                     if let Some(c) = parse_remote_candidate(&candidate) {
+                        tracing::info!("viewer: remote candidate {}", c.to_sdp_string());
+                        gatherer.permit(c.addr().ip(), Instant::now());
                         rtc.add_remote_candidate(c);
                     }
                 }
@@ -801,13 +873,7 @@ pub async fn run_viewer(
             },
             r = udp.recv_from(&mut buf) => {
                 let Some((n, source)) = udp_received(r)? else { continue };
-                let destination = udp.local_addr()?;
-                if let Ok(contents) = (&buf[..n]).try_into() {
-                    rtc.handle_input(Input::Receive(
-                        Instant::now(),
-                        Receive { proto: Protocol::Udp, source, destination, contents },
-                    ))?;
-                }
+                deliver(&mut rtc, &mut gatherer, udp_addr, source, &buf[..n])?;
             }
             // A closed input source (None) just disables this branch: a viewer
             // that stops sending input keeps watching.

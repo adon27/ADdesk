@@ -220,7 +220,7 @@ pub async fn connect_viewer(
         }
         let _ = ws.close(None).await;
     });
-    Ok(SignalLink { tx: out_tx, rx: in_rx, ice_servers })
+    Ok(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default() })
 }
 
 /// One session's ends of its link, held by the pump.
@@ -337,7 +337,7 @@ impl HostSignaling {
                 let mut on_joined = move |ice_servers: Vec<IceServer>| {
                     let (in_tx, in_rx) = mpsc::unbounded_channel();
                     let (out_tx, out_rx) = mpsc::unbounded_channel();
-                    tx.send(SignalLink { tx: out_tx, rx: in_rx, ice_servers }).ok()?;
+                    tx.send(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default() }).ok()?;
                     Some((in_tx, out_rx))
                 };
                 let result = pump(&mut conn, &mut session, Some(&mut on_joined)).await;

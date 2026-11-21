@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod identity;
+pub mod nat;
 pub mod signal;
 pub mod transport;
 

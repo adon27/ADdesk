@@ -30,6 +30,8 @@ pub struct SignalLink {
     pub rx: mpsc::UnboundedReceiver<PeerMessage>,
     /// STUN and TURN servers for this session (none on a LAN).
     pub ice_servers: Vec<IceServer>,
+    /// Which candidates this end offers (all, or relayed only).
+    pub policy: crate::nat::CandidatePolicy,
 }
 
 impl SignalLink {
@@ -38,8 +40,8 @@ impl SignalLink {
         let (a_tx, b_rx) = mpsc::unbounded_channel();
         let (b_tx, a_rx) = mpsc::unbounded_channel();
         (
-            SignalLink { tx: a_tx, rx: a_rx, ice_servers: Vec::new() },
-            SignalLink { tx: b_tx, rx: b_rx, ice_servers: Vec::new() },
+            SignalLink { tx: a_tx, rx: a_rx, ice_servers: Vec::new(), policy: Default::default() },
+            SignalLink { tx: b_tx, rx: b_rx, ice_servers: Vec::new(), policy: Default::default() },
         )
     }
 }
