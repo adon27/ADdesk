@@ -3,10 +3,13 @@
 //! The wire encoding is [`postcard`]: a compact, `no_std`-friendly binary format
 //! with a stable layout, used for both the control channel and the input channel.
 //! Video does not go through here — it rides an RTP H.264 track.
+//!
+//! Signaling with the Cloudflare Worker is JSON instead; see [`signal`].
 
 use serde::{Deserialize, Serialize};
 
 pub mod input;
+pub mod signal;
 
 /// Version of the session protocol. Both ends must agree on it.
 /// 2: input events travel as sequenced `InputPacket`s on two channels.
