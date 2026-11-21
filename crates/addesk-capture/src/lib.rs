@@ -9,6 +9,8 @@ pub use dxgi::DxgiCapturer;
 #[cfg(windows)]
 pub mod gdi;
 
+pub mod resilient;
+
 #[cfg(windows)]
 pub use gdi::{grab_screen_gdi, make_process_dpi_aware};
 
@@ -29,7 +31,22 @@ pub enum CaptureError {
     /// Access to the screen was lost (for example a resolution change or a
     /// secure desktop). The capturer must be created again.
     AccessLost,
+    /// Windows will not let us capture right now: the lock screen or another
+    /// secure desktop is showing, the display is off, or the session is
+    /// disconnected. Not a failure of ours; try again later
+    /// ([`resilient::ResilientCapture`] does).
+    Unavailable(String),
     Other(String),
+}
+
+impl CaptureError {
+    /// True for conditions that pass on their own (worth retrying).
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            CaptureError::Timeout | CaptureError::AccessLost | CaptureError::Unavailable(_)
+        )
+    }
 }
 
 impl std::fmt::Display for CaptureError {
@@ -37,6 +54,7 @@ impl std::fmt::Display for CaptureError {
         match self {
             CaptureError::Timeout => write!(f, "no new frame within the timeout"),
             CaptureError::AccessLost => write!(f, "screen access lost"),
+            CaptureError::Unavailable(why) => write!(f, "screen unavailable for now: {why}"),
             CaptureError::Other(msg) => write!(f, "{msg}"),
         }
     }

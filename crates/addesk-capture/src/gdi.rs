@@ -41,7 +41,7 @@ pub fn grab_screen_gdi(width: u32, height: u32) -> Result<Frame, CaptureError> {
     unsafe {
         let screen = GetDC(HWND::default());
         if screen.is_invalid() {
-            return Err(CaptureError::Other("GetDC(screen) failed".into()));
+            return Err(CaptureError::Unavailable("GetDC(screen) failed".into()));
         }
         let mem = CreateCompatibleDC(screen);
 
@@ -68,7 +68,7 @@ pub fn grab_screen_gdi(width: u32, height: u32) -> Result<Frame, CaptureError> {
             let blt = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT);
             let _ = GdiFlush();
             let frame = blt
-                .map_err(|e| CaptureError::Other(format!("BitBlt: {e}")))
+                .map_err(|e| CaptureError::Unavailable(format!("BitBlt: {e}")))
                 .map(|()| {
                     let len = (width * height * 4) as usize;
                     let mut data = std::slice::from_raw_parts(bits as *const u8, len).to_vec();

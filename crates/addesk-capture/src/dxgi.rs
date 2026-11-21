@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use windows::core::Interface;
-use windows::Win32::Foundation::{E_FAIL, HMODULE};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -19,11 +19,80 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 use crate::{CaptureError, Frame, ScreenCapturer};
+
+/// Sorts a Windows error from opening or reading the duplication: conditions
+/// that pass on their own (secure desktop, display off, disconnected session,
+/// a lost or reset GPU device) are retryable; anything else is fatal.
+fn classify(what: &str, e: windows::core::Error) -> CaptureError {
+    let code = e.code();
+    if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
+        CaptureError::AccessLost
+    } else if code == E_ACCESSDENIED
+        || code == DXGI_ERROR_ACCESS_DENIED
+        || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        || code == DXGI_ERROR_SESSION_DISCONNECTED
+    {
+        CaptureError::Unavailable(format!("{what}: {e}"))
+    } else {
+        CaptureError::Other(format!("{what}: {e}"))
+    }
+}
+
+/// A D3D11 device and context on the default adapter.
+unsafe fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), CaptureError> { unsafe {
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_FLAG(0),
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        Some(&mut D3D_FEATURE_LEVEL::default()),
+        Some(&mut context),
+    )
+    .map_err(|e| CaptureError::Other(format!("D3D11CreateDevice failed: {e}")))?;
+    let device = device.ok_or_else(|| CaptureError::Other("no D3D11 device".into()))?;
+    let context = context.ok_or_else(|| CaptureError::Other("no D3D11 context".into()))?;
+    Ok((device, context))
+}}
+
+/// Output 0 of the device's adapter: the screen we capture.
+unsafe fn primary_output(device: &ID3D11Device) -> Result<IDXGIOutput, CaptureError> { unsafe {
+    let dxgi_device: IDXGIDevice = device
+        .cast()
+        .map_err(|e| CaptureError::Other(format!("cast to IDXGIDevice: {e}")))?;
+    let adapter = dxgi_device
+        .GetAdapter()
+        .map_err(|e| CaptureError::Other(format!("GetAdapter: {e}")))?;
+    adapter
+        .EnumOutputs(0)
+        .map_err(|e| CaptureError::Other(format!("EnumOutputs(0): {e}")))
+}}
+
+/// The size in pixels of the screen [`DxgiCapturer`] captures, read from the
+/// display output. Needs no duplication, so it works even while capture is
+/// refused (lock screen, display off). Physical pixels if the process is DPI
+/// aware ([`crate::make_process_dpi_aware`]).
+pub fn primary_screen_size() -> Result<(u32, u32), CaptureError> {
+    unsafe {
+        let (device, _context) = create_device()?;
+        let desc = primary_output(&device)?
+            .GetDesc()
+            .map_err(|e| CaptureError::Other(format!("output GetDesc: {e}")))?;
+        let r = desc.DesktopCoordinates;
+        Ok(((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32))
+    }
+}
 
 /// A DXGI Desktop Duplication capturer for the primary monitor.
 pub struct DxgiCapturer {
@@ -42,24 +111,7 @@ impl DxgiCapturer {
     /// Creates a capturer for the primary monitor (output 0 of adapter 0).
     pub fn new() -> Result<Self, CaptureError> {
         unsafe {
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_FLAG(0),
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                Some(&mut D3D_FEATURE_LEVEL::default()),
-                Some(&mut context),
-            )
-            .map_err(|e| CaptureError::Other(format!("D3D11CreateDevice failed: {e}")))?;
-
-            let device = device.ok_or_else(|| CaptureError::Other("no D3D11 device".into()))?;
-            let context = context.ok_or_else(|| CaptureError::Other("no D3D11 context".into()))?;
-
+            let (device, context) = create_device()?;
             let duplication = Self::create_duplication(&device)?;
 
             Ok(Self {
@@ -93,21 +145,12 @@ impl DxgiCapturer {
     unsafe fn create_duplication(
         device: &ID3D11Device,
     ) -> Result<IDXGIOutputDuplication, CaptureError> { unsafe {
-        let dxgi_device: IDXGIDevice = device
-            .cast()
-            .map_err(|e| CaptureError::Other(format!("cast to IDXGIDevice: {e}")))?;
-        let adapter = dxgi_device
-            .GetAdapter()
-            .map_err(|e| CaptureError::Other(format!("GetAdapter: {e}")))?;
-        let output = adapter
-            .EnumOutputs(0)
-            .map_err(|e| CaptureError::Other(format!("EnumOutputs(0): {e}")))?;
-        let output1: IDXGIOutput1 = output
+        let output1: IDXGIOutput1 = primary_output(device)?
             .cast()
             .map_err(|e| CaptureError::Other(format!("cast to IDXGIOutput1: {e}")))?;
         output1
             .DuplicateOutput(device)
-            .map_err(|e| CaptureError::Other(format!("DuplicateOutput: {e}")))
+            .map_err(|e| classify("DuplicateOutput", e))
     }}
 
     /// Ensures the staging texture matches `width`x`height`, creating it if needed.
@@ -168,8 +211,7 @@ impl ScreenCapturer for DxgiCapturer {
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
                 .map_err(|e| match e.code() {
                     c if c == DXGI_ERROR_WAIT_TIMEOUT => CaptureError::Timeout,
-                    c if c == DXGI_ERROR_ACCESS_LOST => CaptureError::AccessLost,
-                    _ => CaptureError::Other(format!("AcquireNextFrame: {e}")),
+                    _ => classify("AcquireNextFrame", e),
                 })?;
             self.frame_held = true;
             self.acquires += 1;
