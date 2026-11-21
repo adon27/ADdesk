@@ -99,6 +99,12 @@ pub struct ViewerHandles {
     pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
     /// The host's connection password, as the user typed it.
     pub password: String,
+    /// The app's network watcher sends this machine's new local IP when the
+    /// network changes (Wi-Fi to hotspot, say). The viewer then moves the
+    /// session to a socket on that IP with an ICE restart: video, input, the
+    /// data channels and the encryption carry on. A disconnect it notices
+    /// itself triggers the same restart on the current IP.
+    pub network_change_rx: mpsc::UnboundedReceiver<IpAddr>,
 }
 
 /// Network statistics the viewer reports for its overlay.
@@ -131,6 +137,8 @@ pub enum TransportError {
     /// Host: the viewer did not pass the password check (wrong, unfinished,
     /// or attempts not allowed yet).
     AuthFailed,
+    /// The connection dropped and did not come back within [`RECONNECT_GRACE`].
+    ConnectionLost,
 }
 
 impl std::fmt::Display for TransportError {
@@ -153,8 +161,61 @@ impl std::fmt::Display for TransportError {
                 retry_after.as_secs().max(1)
             ),
             TransportError::AuthFailed => write!(f, "the viewer did not pass the password check"),
+            TransportError::ConnectionLost => {
+                write!(f, "the connection dropped and did not come back within {} s", RECONNECT_GRACE.as_secs())
+            }
         }
     }
+}
+
+/// ICE timing for noticing a dead path in about 5 s instead of str0m's
+/// default of about 19 s (RTO 250 ms doubling to 3 s, 9 retransmits). The
+/// viewer restarts sooner after its network dies, and the host notices a
+/// vanished viewer sooner. Costs a consent check every 1.5 s; a false alarm
+/// on a very lossy link just triggers a restart.
+fn with_fast_ice(mut config: str0m::RtcConfig) -> str0m::RtcConfig {
+    config.set_max_stun_rto(std::time::Duration::from_millis(1500));
+    config.set_max_stun_retransmits(5);
+    config
+}
+
+/// Nothing at all received for this long means the path is dead. ICE alone
+/// is slow to say so: str0m keeps a pair alive for 15 s after the peer's last
+/// check (a fixed constant in its ICE agent). With consent checks every
+/// 1.5 s (`with_fast_ice`), 5 s of silence is about three missed in a row.
+const SILENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a session waits for a dropped connection to come back (through
+/// an ICE restart) before it ends.
+pub const RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+/// Viewer: while disconnected, try another ICE restart this often.
+const RESTART_RETRY: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Viewer: moves the session to a new UDP socket on `ip` and starts an ICE
+/// restart. Returns the socket, its address, a gatherer for it, and the
+/// pending offer to complete with the host's answer.
+///
+/// The offer carries no candidates: str0m restarts ICE (and drops the old
+/// local candidates) only when the answer is accepted, so the new ones are
+/// added after that.
+fn begin_ice_restart(
+    rtc: &mut Rtc,
+    signal: &SignalLink,
+    ip: IpAddr,
+    servers: &[nat::Server],
+) -> Result<(UdpSocket, SocketAddr, Gatherer, str0m::change::SdpPendingOffer), TransportError> {
+    let udp = bind_udp(SocketAddr::new(ip, 0))?;
+    let addr = SocketAddr::new(ip, udp.local_addr()?.port());
+    let gatherer = Gatherer::new(addr, servers, signal.policy, Instant::now());
+    let mut change = rtc.sdp_api();
+    change.ice_restart(false);
+    let (offer, pending) = change.apply().ok_or(TransportError::NoChanges)?;
+    signal
+        .tx
+        .send(PeerMessage::Offer { sdp: offer.to_sdp_string(), ice_restart: true })
+        .map_err(|_| TransportError::SignalingClosed)?;
+    tracing::info!("viewer: ICE restart from {addr}");
+    Ok((udp, addr, gatherer, pending))
 }
 
 fn millis(d: std::time::Duration) -> u32 {
@@ -200,7 +261,12 @@ fn trickle_local(rtc: &mut Rtc, signal: &SignalLink, candidate: Candidate) {
 async fn send_out(udp: &UdpSocket, gatherer: &mut Gatherer, t: str0m::net::Transmit) -> std::io::Result<()> {
     match gatherer.outgoing(t.source, t.destination, &t.contents, Instant::now()) {
         Outgoing::Direct => {
-            udp.send_to(&t.contents, t.destination).await?;
+            // Not fatal: right after a network change the socket's address
+            // may be gone ("address not available", "network unreachable").
+            // ICE decides whether the path is dead, and a restart moves on.
+            if let Err(e) = udp.send_to(&t.contents, t.destination).await {
+                tracing::debug!("udp: send to {} failed: {e}", t.destination);
+            }
         }
         Outgoing::ViaTurn { server, data } => {
             if let Err(e) = udp.send_to(&data, server).await {
@@ -221,11 +287,16 @@ async fn pump_gatherer(
     rtc: &mut Rtc,
     signal: &SignalLink,
     end_sent: &mut bool,
+    hold_candidates: bool,
 ) {
     while let Some((to, data)) = gatherer.poll_transmit() {
         if let Err(e) = udp.send_to(&data, to).await {
             tracing::debug!("gatherer: send to {to} failed: {e}");
         }
+    }
+    // During an ICE restart, candidates wait until the answer is accepted.
+    if hold_candidates {
+        return;
     }
     while let Some(c) = gatherer.poll_candidate() {
         tracing::info!("local candidate: {}", c.to_sdp_string());
@@ -333,11 +404,13 @@ pub async fn run_host(
     // str0m's pacer: media leaves at ~1.1x the estimate in bursts of at most
     // 63 KB, instead of a whole frame at once.
     let initial = INITIAL_ESTIMATE_BPS.min(handles.max_bitrate_bps.max(1));
-    let mut rtc = Rtc::builder()
-        .clear_codecs()
-        .enable_h264(true)
-        .enable_bwe(Some(Bitrate::bps(initial as u64)))
-        .build(Instant::now());
+    let mut rtc = with_fast_ice(
+        Rtc::builder()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_bwe(Some(Bitrate::bps(initial as u64))),
+    )
+    .build(Instant::now());
     // No minimum (no padding just to keep a rate up while the screen is
     // still); probe up to the host's ceiling.
     //
@@ -397,9 +470,13 @@ pub async fn run_host(
     let mut host_pake: Option<(HostPake, PendingAttempt)> = None;
     // Set when the session is to end after LINGER (a final message is in flight).
     let mut closing: Option<Instant> = None;
+    // When the connection dropped (the viewer may be switching networks),
+    // and when anything last arrived (for SILENCE).
+    let mut disconnected_since: Option<Instant> = None;
+    let mut last_rx = Instant::now();
 
     loop {
-        pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent).await;
+        pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent, false).await;
         // Drain all pending output, then stop at the next timeout.
         let timeout = loop {
             match rtc.poll_output()? {
@@ -539,8 +616,24 @@ pub async fn run_host(
                         let _ = handles.force_keyframe_tx.send(());
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        tracing::info!("host: viewer disconnected");
-                        return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
+                        // With signaling still up, the viewer may be switching
+                        // networks: wait for its ICE restart. Without it, or
+                        // before the password check, the session is over.
+                        if !signal_open || !authed {
+                            tracing::info!("host: viewer disconnected");
+                            return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
+                        }
+                        if disconnected_since.is_none() {
+                            tracing::info!("host: connection dropped; waiting up to {RECONNECT_GRACE:?} for the viewer");
+                            disconnected_since = Some(Instant::now());
+                        }
+                    }
+                    Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed) => {
+                        if let Some(since) = disconnected_since.take() {
+                            tracing::info!("host: viewer back after {:?}", since.elapsed());
+                            // Frames were lost meanwhile: start the picture afresh.
+                            let _ = handles.force_keyframe_tx.send(());
+                        }
                     }
                     _ => {}
                 },
@@ -562,11 +655,27 @@ pub async fn run_host(
             tracing::info!("host: no password check within {AUTH_TIMEOUT:?}");
             return Err(TransportError::AuthFailed);
         }
+        // Silence: the same as ICE saying disconnected, only sooner.
+        let silent_at = (authed && disconnected_since.is_none()).then_some(last_rx + SILENCE);
+        if silent_at.is_some_and(|t| now >= t) {
+            if !signal_open {
+                tracing::info!("host: viewer gone");
+                return Ok(());
+            }
+            tracing::info!("host: nothing from the viewer for {SILENCE:?}; waiting up to {RECONNECT_GRACE:?}");
+            disconnected_since = Some(now);
+        }
+        let give_up = disconnected_since.map(|t| t + RECONNECT_GRACE);
+        if give_up.is_some_and(|t| now >= t) {
+            tracing::info!("host: the viewer did not come back");
+            return Err(TransportError::ConnectionLost);
+        }
 
-        // Also wake for the connect and auth deadlines, the linger and the
-        // gatherer (STUN retries, TURN refreshes).
+        // Also wake for the connect and auth deadlines, the linger, the
+        // silence check, the reconnect grace and the gatherer.
         let mut wake = timeout;
-        let deadlines = [(!connected).then_some(deadline), auth_deadline, closing, gatherer.next_timeout(now)];
+        let deadlines =
+            [(!connected).then_some(deadline), auth_deadline, closing, gatherer.next_timeout(now), give_up, silent_at];
         for t in deadlines.into_iter().flatten() {
             wake = wake.min(t);
         }
@@ -583,7 +692,26 @@ pub async fn run_host(
                     if !connected {
                         return Err(TransportError::SignalingClosed);
                     }
+                    // A dropped connection can no longer be restarted.
+                    if disconnected_since.is_some() {
+                        tracing::info!("host: viewer gone");
+                        return Ok(());
+                    }
                     tracing::info!("host: signaling ended; the session carries on");
+                }
+                // The viewer's ICE restart (its network changed): answer it.
+                // Our local candidates are kept and go in the answer.
+                Some(PeerMessage::Offer { sdp, .. }) if pending.is_none() => {
+                    let answer = SdpOffer::from_sdp_string(&sdp)
+                        .map_err(|e| e.to_string())
+                        .and_then(|o| rtc.sdp_api().accept_offer(o).map_err(|e| e.to_string()));
+                    match answer {
+                        Ok(a) => {
+                            tracing::info!("host: answering the viewer's ICE restart");
+                            let _ = signal.tx.send(PeerMessage::Answer { sdp: a.to_sdp_string() });
+                        }
+                        Err(e) => tracing::warn!("host: could not accept the viewer's offer: {e}"),
+                    }
                 }
                 Some(PeerMessage::Answer { sdp }) => match pending.take() {
                     Some(p) => {
@@ -615,6 +743,12 @@ pub async fn run_host(
             r = udp.recv_from(&mut buf) => {
                 let Some((n, source)) = udp_received(r)? else { continue };
                 deliver(&mut rtc, &mut gatherer, udp_addr, source, &buf[..n])?;
+                last_rx = Instant::now();
+                // Traffic again after a drop: the viewer is back.
+                if let Some(since) = disconnected_since.take() {
+                    tracing::info!("host: viewer back after {:?}", since.elapsed());
+                    let _ = handles.force_keyframe_tx.send(());
+                }
             }
             Some(msg) = handles.control_out_rx.recv(), if control_open && authed => {
                 send_control(&mut rtc, control_cid, &msg);
@@ -662,15 +796,19 @@ pub async fn run_viewer(
         }
     };
 
-    let udp = bind_udp(SocketAddr::new(local_ip, 0))?;
-    let udp_addr = SocketAddr::new(local_ip, udp.local_addr()?.port());
+    // Replaced on a network change (see `begin_ice_restart`).
+    let mut current_ip = local_ip;
+    let mut udp = bind_udp(SocketAddr::new(local_ip, 0))?;
+    let mut udp_addr = SocketAddr::new(local_ip, udp.local_addr()?.port());
 
-    let mut rtc = Rtc::builder()
-        .clear_codecs()
-        .enable_h264(true)
-        // PeerStats (RTT, loss) about once a second, for the overlay.
-        .set_stats_interval(Some(std::time::Duration::from_secs(1)))
-        .build(Instant::now());
+    let mut rtc = with_fast_ice(
+        Rtc::builder()
+            .clear_codecs()
+            .enable_h264(true)
+            // PeerStats (RTT, loss) about once a second, for the overlay.
+            .set_stats_interval(Some(std::time::Duration::from_secs(1))),
+    )
+    .build(Instant::now());
 
     let answer = rtc
         .sdp_api()
@@ -713,8 +851,31 @@ pub async fn run_viewer(
     // A final `Bye` is in flight; end with this result after LINGER.
     let mut closing: Option<(Instant, TransportError)> = None;
 
+    // Surviving a network switch: the restart offer waiting for its answer
+    // (with when it was sent), when the connection dropped, and a restart to
+    // begin after the next output drain (on this IP).
+    let mut restart: Option<(str0m::change::SdpPendingOffer, Instant)> = None;
+    let mut last_restart: Option<Instant> = None;
+    let mut disconnected_since: Option<Instant> = None;
+    let mut want_restart: Option<IpAddr> = None;
+    // When anything last arrived (for SILENCE), and whether the current drop
+    // was noticed that way (then traffic resuming ends it).
+    let mut last_rx = Instant::now();
+    let mut silence_flagged = false;
+
     loop {
-        pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent).await;
+        if let Some(ip) = want_restart.take() {
+            let (new_udp, new_addr, new_gatherer, pending) = begin_ice_restart(&mut rtc, &signal, ip, &servers)?;
+            udp = new_udp;
+            udp_addr = new_addr;
+            gatherer = new_gatherer;
+            current_ip = ip;
+            end_sent = false;
+            let now = Instant::now();
+            restart = Some((pending, now));
+            last_restart = Some(now);
+        }
+        pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent, restart.is_some()).await;
         let timeout = loop {
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
@@ -815,8 +976,25 @@ pub async fn run_viewer(
                         }
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        tracing::info!("viewer: host disconnected");
-                        return Ok(());
+                        // Without signaling there is no way to restart; before
+                        // the password check there is no session to keep.
+                        if !signal_open || !authed {
+                            tracing::info!("viewer: host disconnected");
+                            return Ok(());
+                        }
+                        if disconnected_since.is_none() {
+                            tracing::info!("viewer: connection dropped; restarting ICE");
+                            disconnected_since = Some(Instant::now());
+                            if restart.is_none() {
+                                want_restart = Some(current_ip);
+                            }
+                        }
+                    }
+                    Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed) => {
+                        if let Some(since) = disconnected_since.take() {
+                            tracing::info!("viewer: reconnected after {:?}", since.elapsed());
+                            silence_flagged = false;
+                        }
                     }
                     _ => {}
                 },
@@ -840,9 +1018,44 @@ pub async fn run_viewer(
         if closing.is_none() && auth_deadline.is_some_and(|t| now >= t) {
             return Err(TransportError::AuthFailed);
         }
+        // Silence: the same as ICE saying disconnected, only sooner.
+        let silent_at = (authed && disconnected_since.is_none()).then_some(last_rx + SILENCE);
+        if silent_at.is_some_and(|t| now >= t) {
+            if !signal_open {
+                tracing::info!("viewer: nothing from the host for {SILENCE:?}, and no signaling to restart with");
+                return Ok(());
+            }
+            tracing::info!("viewer: nothing from the host for {SILENCE:?}; restarting ICE");
+            disconnected_since = Some(now);
+            silence_flagged = true;
+            if restart.is_none() {
+                want_restart = Some(current_ip);
+                continue;
+            }
+        }
+        // While disconnected: give up after the grace period, and retry the
+        // restart every RESTART_RETRY (the first may have been lost, or the
+        // network may still have been settling).
+        let give_up = disconnected_since.map(|t| t + RECONNECT_GRACE);
+        if give_up.is_some_and(|t| now >= t) {
+            return Err(TransportError::ConnectionLost);
+        }
+        let retry_at = disconnected_since.and(last_restart).map(|t| t + RESTART_RETRY);
+        if retry_at.is_some_and(|t| now >= t) && want_restart.is_none() {
+            tracing::info!("viewer: still disconnected; restarting ICE again");
+            want_restart = Some(current_ip);
+            continue;
+        }
         let mut wake = timeout;
-        let deadlines =
-            [(!connected).then_some(deadline), auth_deadline, closing.as_ref().map(|c| c.0), gatherer.next_timeout(now)];
+        let deadlines = [
+            (!connected).then_some(deadline),
+            auth_deadline,
+            closing.as_ref().map(|c| c.0),
+            gatherer.next_timeout(now),
+            give_up,
+            retry_at,
+            silent_at,
+        ];
         for t in deadlines.into_iter().flatten() {
             wake = wake.min(t);
         }
@@ -853,6 +1066,11 @@ pub async fn run_viewer(
                 gatherer.handle_timeout(now);
                 rtc.handle_input(Input::Timeout(now))?;
             }
+            // The network changed: move to the new address.
+            Some(ip) = handles.network_change_rx.recv(), if signal_open && authed => {
+                tracing::info!("viewer: network changed; local address now {ip}");
+                want_restart = Some(ip);
+            }
             msg = signal.rx.recv(), if signal_open => match msg {
                 None => {
                     signal_open = false;
@@ -861,6 +1079,29 @@ pub async fn run_viewer(
                     }
                     tracing::info!("viewer: signaling ended; the session carries on");
                 }
+                // The host's answer to our ICE restart.
+                Some(PeerMessage::Answer { sdp }) => match restart.take() {
+                    Some((pending, sent)) => {
+                        let accepted = SdpAnswer::from_sdp_string(&sdp)
+                            .map_err(|e| e.to_string())
+                            .and_then(|a| rtc.sdp_api().accept_answer(pending, a).map_err(|e| e.to_string()));
+                        match accepted {
+                            Ok(()) => {
+                                tracing::info!("viewer: ICE restart answered after {:?}", sent.elapsed());
+                                // ICE has restarted: now the new socket's candidates.
+                                if signal.policy == CandidatePolicy::All {
+                                    if let Ok(c) = Candidate::host(udp_addr, "udp") {
+                                        trickle_local(&mut rtc, &signal, c);
+                                    }
+                                }
+                            }
+                            // A stale answer (a newer restart replaced it): the
+                            // retry timer starts another.
+                            Err(e) => tracing::warn!("viewer: ICE restart answer not accepted: {e}"),
+                        }
+                    }
+                    None => tracing::debug!("viewer: ignored an answer with no restart pending"),
+                },
                 Some(PeerMessage::Candidate { candidate }) => {
                     if let Some(c) = parse_remote_candidate(&candidate) {
                         tracing::info!("viewer: remote candidate {}", c.to_sdp_string());
@@ -874,6 +1115,12 @@ pub async fn run_viewer(
             r = udp.recv_from(&mut buf) => {
                 let Some((n, source)) = udp_received(r)? else { continue };
                 deliver(&mut rtc, &mut gatherer, udp_addr, source, &buf[..n])?;
+                last_rx = Instant::now();
+                // Traffic again after a silence-flagged drop: the path is back.
+                if silence_flagged && disconnected_since.take().is_some() {
+                    silence_flagged = false;
+                    tracing::info!("viewer: traffic resumed");
+                }
             }
             // A closed input source (None) just disables this branch: a viewer
             // that stops sending input keeps watching.
@@ -949,10 +1196,12 @@ const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// leaving after a failed password, or a peer restarting) and must not end
 /// the session: ICE decides when the peer is really gone.
 fn udp_received(r: std::io::Result<(usize, SocketAddr)>) -> std::io::Result<Option<(usize, SocketAddr)>> {
+    use std::io::ErrorKind::*;
     match r {
         Ok(x) => Ok(Some(x)),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-            tracing::debug!("udp: ignored {e} (an earlier packet hit a closed port)");
+        // The network changing underneath the socket reports these too.
+        Err(e) if matches!(e.kind(), ConnectionReset | NetworkUnreachable | HostUnreachable | NetworkDown | AddrNotAvailable) => {
+            tracing::debug!("udp: ignored {e} (an earlier packet hit a closed port, or the network changed)");
             Ok(None)
         }
         Err(e) => Err(e),
@@ -1070,6 +1319,7 @@ mod tests {
                 net_tx: mpsc::unbounded_channel().0,
                 control_out_rx: mpsc::unbounded_channel().1,
                 password: viewer_password.into(),
+                network_change_rx: mpsc::unbounded_channel().1,
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -1162,6 +1412,166 @@ mod tests {
         assert_eq!(limiter.lock().unwrap().failures(), 0, "a success did not clear the earlier failure");
     }
 
+    /// A host and a viewer streaming over an in-memory signaling link, with
+    /// the viewer's network-change sender and the receiving ends exposed.
+    struct Live {
+        host: tokio::task::JoinHandle<Result<(), TransportError>>,
+        viewer: tokio::task::JoinHandle<Result<(), TransportError>>,
+        net_change: mpsc::UnboundedSender<IpAddr>,
+        videos: mpsc::UnboundedReceiver<Vec<u8>>,
+        controls: mpsc::UnboundedReceiver<ControlMessage>,
+        inputs: mpsc::UnboundedReceiver<InputEvent>,
+        feeder: tokio::task::JoinHandle<()>,
+    }
+
+    fn live_session() -> Live {
+        live_session_with(SignalLink::pair())
+    }
+
+    fn live_session_with((host_link, viewer_link): (SignalLink, SignalLink)) -> Live {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (input_tx, inputs) = mpsc::unbounded_channel::<InputEvent>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (320, 240),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: mpsc::unbounded_channel().0,
+                input_tx,
+                control_out_rx: mpsc::unbounded_channel().1,
+                control_in_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                max_bitrate_bps: 2_000_000,
+                auth: HostAuth::new(TEST_PASSWORD),
+            },
+        ));
+        let (vtx, videos) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctx, controls) = mpsc::unbounded_channel::<ControlMessage>();
+        let (itx, irx) = mpsc::unbounded_channel::<InputEvent>();
+        let (net_change, network_change_rx) = mpsc::unbounded_channel();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: ctx,
+                input_rx: irx,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: TEST_PASSWORD.into(),
+                network_change_rx,
+            },
+        ));
+        let feeder = tokio::spawn(async move {
+            let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+            let f = solid_frame(320, 240);
+            for i in 0..100_000u32 {
+                let _ = itx.send(InputEvent::Key { hid_usage: 0x04, pressed: i % 2 == 0 });
+                // A key frame now and then, as the host's capture side sends
+                // one when asked after a reconnect.
+                if video_tx.send(enc.encode(&f, i % 50 == 0).unwrap().data).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        Live { host, viewer, net_change, videos, controls, inputs, feeder }
+    }
+
+    /// Waits for `n` video frames; returns when each arrived.
+    async fn frames(videos: &mut mpsc::UnboundedReceiver<Vec<u8>>, n: usize, limit: Duration) -> Vec<Instant> {
+        let mut at = Vec::new();
+        let _ = tokio::time::timeout(limit, async {
+            while at.len() < n {
+                match videos.recv().await {
+                    Some(_) => at.push(Instant::now()),
+                    None => return,
+                }
+            }
+        })
+        .await;
+        at
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_switch_moves_the_session_without_starting_it_again() {
+        let mut s = live_session();
+        assert_eq!(frames(&mut s.videos, 25, Duration::from_secs(15)).await.len(), 25, "no video before the switch");
+        while s.inputs.try_recv().is_ok() {}
+
+        // The viewer "moves" to another address (another loopback address
+        // stands in for a new network). Its old socket is dropped.
+        let switched = Instant::now();
+        s.net_change.send("127.0.0.2".parse().unwrap()).unwrap();
+        let after = frames(&mut s.videos, 60, Duration::from_secs(15)).await;
+        assert_eq!(after.len(), 60, "video did not carry on after the switch");
+        // The longest gap in the picture around the switch.
+        let mut times = vec![switched];
+        times.extend(&after);
+        let freeze = times.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        println!("longest gap in the video around the switch: {freeze:?}");
+        assert!(freeze < Duration::from_secs(5), "picture froze for {freeze:?}");
+
+        // Input still reaches the host, after the switch.
+        let input = tokio::time::timeout(Duration::from_secs(5), s.inputs.recv()).await.expect("no input after the switch");
+        assert!(input.is_some());
+        // The same session: one ScreenInfo, no second password check.
+        let mut screen_infos = 0;
+        while let Ok(m) = s.controls.try_recv() {
+            if matches!(m, ControlMessage::ScreenInfo { .. }) {
+                screen_infos += 1;
+            }
+        }
+        assert_eq!(screen_infos, 1, "the session started again instead of moving");
+        assert!(!s.host.is_finished() && !s.viewer.is_finished(), "a side ended");
+
+        // And a second switch, back again.
+        s.net_change.send("127.0.0.1".parse().unwrap()).unwrap();
+        assert_eq!(frames(&mut s.videos, 30, Duration::from_secs(15)).await.len(), 30, "no video after switching back");
+
+        s.feeder.abort();
+        s.host.abort();
+        s.viewer.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_ends_promptly_when_the_viewer_vanishes_with_its_signaling() {
+        let mut s = live_session();
+        assert_eq!(frames(&mut s.videos, 10, Duration::from_secs(15)).await.len(), 10);
+        // Gone without a word: no Bye, signaling closed (as a dropped
+        // connection to the server looks), socket closed.
+        let gone = Instant::now();
+        s.viewer.abort();
+        let ended = tokio::time::timeout(Duration::from_secs(15), &mut s.host).await;
+        let ended = ended.expect("host still waiting after 15 s").unwrap();
+        println!("host ended {:?} after the viewer vanished: {ended:?}", gone.elapsed());
+        assert!(ended.is_ok(), "host: {ended:?}");
+        assert!(gone.elapsed() < Duration::from_secs(8), "the host took {:?} to notice", gone.elapsed());
+        s.feeder.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_signaling_still_up_the_host_waits_for_a_restart_then_gives_up() {
+        let (host_link, viewer_link) = SignalLink::pair();
+        // Keep the viewer's side of signaling open after the viewer is gone,
+        // as when only its network dropped.
+        let _signaling = viewer_link.tx.clone();
+        let mut s = live_session_with((host_link, viewer_link));
+        assert_eq!(frames(&mut s.videos, 10, Duration::from_secs(15)).await.len(), 10);
+        let gone = Instant::now();
+        s.viewer.abort();
+        let ended = tokio::time::timeout(SILENCE + RECONNECT_GRACE + Duration::from_secs(5), &mut s.host).await;
+        let ended = ended.expect("the host waited forever").unwrap();
+        let waited = gone.elapsed();
+        println!("host gave up after {waited:?}: {ended:?}");
+        assert!(matches!(ended, Err(TransportError::ConnectionLost)), "host: {ended:?}");
+        assert!(waited >= RECONNECT_GRACE, "the host did not wait for a restart ({waited:?})");
+        s.feeder.abort();
+    }
+
     fn solid_frame(w: u32, h: u32) -> Frame {
         // A simple two-tone frame so the encoder produces real, varying content.
         let mut data = vec![0u8; (w * h * 4) as usize];
@@ -1225,6 +1635,7 @@ mod tests {
                 net_tx: ntx,
                 control_out_rx: corx,
                 password: TEST_PASSWORD.into(),
+                network_change_rx: mpsc::unbounded_channel().1,
             },
         ));
         tokio::spawn(async move { while vrx.recv().await.is_some() {} });
@@ -1327,6 +1738,7 @@ mod tests {
                 net_tx,
                 control_out_rx: viewer_ctrl_rx,
                 password: TEST_PASSWORD.into(),
+                network_change_rx: mpsc::unbounded_channel().1,
             },
         ));
 

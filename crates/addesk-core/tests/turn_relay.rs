@@ -173,6 +173,7 @@ async fn a_session_works_with_only_relayed_candidates() {
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (ctx, mut crx) = mpsc::unbounded_channel::<ControlMessage>();
     let (itx, irx) = mpsc::unbounded_channel::<InputEvent>();
+    let (net_tx, net_rx) = mpsc::unbounded_channel();
     let viewer = tokio::spawn(run_viewer(
         viewer_link,
         ip,
@@ -183,6 +184,7 @@ async fn a_session_works_with_only_relayed_candidates() {
             net_tx: mpsc::unbounded_channel().0,
             control_out_rx: mpsc::unbounded_channel().1,
             password: "k7m2p9xq".into(),
+            network_change_rx: net_rx,
         },
     ));
     tokio::spawn(async move {
@@ -216,6 +218,33 @@ async fn a_session_works_with_only_relayed_candidates() {
     let relayed = turn.relayed.load(Ordering::Relaxed);
     println!("datagrams relayed by the TURN server: {relayed}");
     assert!(relayed > 50, "only {relayed} datagrams went through the relay");
+
+    // The viewer switches networks while relayed: its new socket needs a new
+    // allocation, and the host must permit and use the new relay address.
+    let switched = Instant::now();
+    net_tx.send("127.0.0.2".parse().unwrap()).unwrap();
+    // Frames that were already queued may still arrive; count fresh ones.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while vrx.try_recv().is_ok() {}
+    let mut after = 0;
+    let first_after = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut first = None;
+        while after < 30 {
+            match vrx.recv().await {
+                Some(_) => {
+                    after += 1;
+                    first.get_or_insert(switched.elapsed());
+                }
+                None => break,
+            }
+        }
+        first
+    })
+    .await
+    .expect("video did not carry on through the relay after the switch");
+    println!("relayed session: first frame {first_after:?} after the switch; 30 frames since");
+    assert_eq!(after, 30);
+    assert!(!host.is_finished() && !viewer.is_finished());
 
     host.abort();
     viewer.abort();

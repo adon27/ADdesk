@@ -122,6 +122,30 @@ fn group_password(p: &str) -> String {
     format!("{a} {b}")
 }
 
+/// Watches which local address the OS routes from (once a second) and reports
+/// each change, so the viewer can move its session to the new network with
+/// an ICE restart (phase 2 task 7). While there is no network at all (the
+/// lookup falls back to loopback) nothing is reported: the transport notices
+/// the silence itself and retries, and the next real address is reported.
+fn watch_network(start: std::net::IpAddr) -> tokio::sync::mpsc::UnboundedReceiver<std::net::IpAddr> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let _ = std::thread::Builder::new().name("net-watch".to_string()).spawn(move || {
+        let mut current = start;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = local_ipv4();
+            if now != current && !now.is_loopback() && !now.is_unspecified() {
+                println!("ADdesk viewer: network changed ({current} -> {now}); moving the session");
+                current = now;
+                if tx.send(now).is_err() {
+                    return; // the session has ended
+                }
+            }
+        }
+    });
+    rx
+}
+
 /// The host's connection password, for a viewer: `ADDESK_PASSWORD` if set,
 /// otherwise asked for on the console.
 fn viewer_password() -> std::io::Result<String> {
@@ -975,6 +999,7 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                     net_tx,
                     control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
                     password: password.clone(),
+                    network_change_rx: watch_network(local_ip),
                 },
             )) {
                 let msg = format!("connection ended: {e}");
@@ -1154,6 +1179,7 @@ fn run_view_snapshot(
                 net_tx,
                 control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
                 password: password.clone(),
+                network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
             },
         )) {
             eprintln!("view-snapshot: {e}");
@@ -1359,6 +1385,7 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
                 net_tx,
                 control_out_rx: to_host_rx,
                 password: password.clone(),
+                network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
             },
         )) {
             eprintln!("probe: connection ended: {e}");

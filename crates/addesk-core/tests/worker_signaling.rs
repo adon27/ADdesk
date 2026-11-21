@@ -109,7 +109,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
     let viewer_task = tokio::spawn(run_viewer(
         viewer_link,
         ip,
-        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into() },
+        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into(), network_change_rx: mpsc::unbounded_channel().1 },
     ));
     tokio::spawn(async move {
         let mut enc = H264Encoder::new(2_000_000, 30.0).unwrap();
