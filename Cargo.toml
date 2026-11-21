@@ -18,3 +18,11 @@ addesk-input = { path = "crates/addesk-input" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Argon2id (account passwords, phase 3) is very slow unoptimized: ~7.7 s per
+# sign-in in a debug build instead of a fraction of a second. Optimize it
+# (and the BLAKE2b it uses) even in debug builds and tests.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
