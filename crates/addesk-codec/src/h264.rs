@@ -41,7 +41,9 @@ pub enum CodecError {
 impl std::fmt::Display for CodecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CodecError::OpenH264(e) => write!(f, "openh264: {e}"),
+            // Debug, not Display: openh264's Display prints nothing for some
+            // errors, which once left an empty line in the host's log.
+            CodecError::OpenH264(e) => write!(f, "openh264: {e:?}"),
         }
     }
 }
@@ -59,6 +61,22 @@ impl From<openh264::Error> for CodecError {
 /// single encoder thread to keep latency predictable.
 pub struct H264Encoder {
     inner: Encoder,
+    max_fps: f32,
+    threads: u16,
+    /// OpenH264 initializes on its first frame; until then runtime options
+    /// such as the bitrate cannot be set on it.
+    started: bool,
+}
+
+fn make_encoder(bitrate_bps: u32, max_fps: f32, threads: u16) -> Result<Encoder, CodecError> {
+    let config = EncoderConfig::new()
+        .usage_type(UsageType::ScreenContentRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .set_bitrate_bps(bitrate_bps)
+        .max_frame_rate(max_fps)
+        .enable_skip_frame(false)
+        .set_multiple_thread_idc(threads);
+    Ok(Encoder::with_api_config(OpenH264API::from_source(), config)?)
 }
 
 impl H264Encoder {
@@ -71,24 +89,26 @@ impl H264Encoder {
     /// Like [`new`](Self::new), with OpenH264's own worker threads (`0` lets
     /// OpenH264 decide). More threads split each frame into slices.
     pub fn with_threads(target_bitrate_bps: u32, max_fps: f32, threads: u16) -> Result<Self, CodecError> {
-        let config = EncoderConfig::new()
-            .usage_type(UsageType::ScreenContentRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            .set_bitrate_bps(target_bitrate_bps)
-            .max_frame_rate(max_fps)
-            .enable_skip_frame(false)
-            .set_multiple_thread_idc(threads);
-        let inner = Encoder::with_api_config(OpenH264API::from_source(), config)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: make_encoder(target_bitrate_bps, max_fps, threads)?,
+            max_fps,
+            threads,
+            started: false,
+        })
     }
 
     /// Changes the target bitrate (bits per second) from the next frame on.
     ///
-    /// Used to send one sharp frame when the screen goes still, and later to
-    /// follow the network's bandwidth estimate. Has no effect before the first
-    /// frame is encoded (the encoder initializes on its first frame).
+    /// Used to follow the network's bandwidth estimate, and to send one sharp
+    /// frame when the screen goes still. Before the first frame OpenH264 rejects
+    /// runtime options, so then the encoder is simply rebuilt at the new rate
+    /// (nothing has been encoded yet, so nothing is lost).
     pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), CodecError> {
         use openh264_sys2::{TagBitrateInfo, ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL};
+        if !self.started {
+            self.inner = make_encoder(bitrate_bps, self.max_fps, self.threads)?;
+            return Ok(());
+        }
         let mut info = TagBitrateInfo {
             iLayer: SPATIAL_LAYER_ALL,
             iBitrate: bitrate_bps.min(i32::MAX as u32) as i32,
@@ -125,6 +145,7 @@ impl VideoEncoder for H264Encoder {
             self.inner.force_intra_frame();
         }
         let bitstream = self.inner.encode(&yuv)?;
+        self.started = true;
         let key_frame = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
         Ok(EncodedFrame {
             data: bitstream.to_vec(),
@@ -306,6 +327,23 @@ mod tests {
             let k2 = passes(&mut enc, &mut dec, &frame, 1, false);
             println!("boost x{boost:>3}: first {first:.2} -> key1 {k1:.2} -> key2 {k2:.2}");
         }
+    }
+
+    /// The host may learn a new bandwidth estimate before it has encoded
+    /// anything (capture refused at startup while a viewer is already
+    /// connected). Changing the bitrate then must work, and must take effect.
+    #[test]
+    fn set_bitrate_before_the_first_frame_works() {
+        let mut enc = H264Encoder::new(150_000, 30.0).expect("encoder");
+        enc.set_bitrate(4_500_000).expect("set_bitrate before any frame");
+        let mut dec = H264Decoder::new().expect("decoder");
+        let frame = detailed_frame(320, 240);
+        let fresh = passes(&mut H264Encoder::new(4_500_000, 30.0).unwrap(), &mut H264Decoder::new().unwrap(), &frame, 1, true);
+        let changed = passes(&mut enc, &mut dec, &frame, 1, true);
+        assert!(
+            (changed - fresh).abs() < 0.5,
+            "bitrate set before the first frame was ignored: {changed:.2} vs {fresh:.2}"
+        );
     }
 
     /// What the host does instead when the screen goes still: raise the bitrate

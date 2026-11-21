@@ -4,7 +4,7 @@
 pub mod dxgi;
 
 #[cfg(windows)]
-pub use dxgi::DxgiCapturer;
+pub use dxgi::{primary_screen_size, DxgiCapturer};
 
 #[cfg(windows)]
 pub mod gdi;

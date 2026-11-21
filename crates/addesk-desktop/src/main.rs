@@ -350,15 +350,18 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// one shows the latency probe's square ([`run_probe_target`]).
 #[cfg(windows)]
 fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use addesk_capture::DxgiCapturer;
+    use addesk_capture::resilient::ResilientCapture;
     use addesk_core::proto::ControlMessage;
     use addesk_core::transport::{run_host, HostHandles};
     use tokio::sync::mpsc;
 
     let ip = local_ipv4();
 
-    let capturer = DxgiCapturer::new()?;
-    let (width, height) = capturer.size();
+    // The screen size comes from the display output, which works even while
+    // Windows refuses capture (lock screen, display off): the host starts
+    // listening anyway and begins capturing as soon as it is allowed.
+    let (width, height) = addesk_capture::primary_screen_size()?;
+    let capture = ResilientCapture::new(HostSource::from_env());
 
     println!("ADdesk host: sharing a {width}x{height} screen");
     if probe {
@@ -385,7 +388,9 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
     std::thread::Builder::new()
         .name("capture-encode".to_string())
         .spawn(move || {
-            if let Err(e) = capture_encode_loop(capturer, video_tx, force_key_rx, ctrl_out_tx, estimate_rx) {
+            if let Err(e) =
+                capture_encode_loop(capture, (width, height), video_tx, force_key_rx, ctrl_out_tx, estimate_rx)
+            {
                 eprintln!("capture/encode stopped: {e}");
             }
         })?;
@@ -455,6 +460,95 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
 /// How long the screen must be unchanged before the sharp frame is sent.
 const SHARPEN_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// The host's capture source: DXGI, optionally refusing capture inside a time
+/// window to test recovery without locking the PC:
+/// `ADDESK_SIMULATE_CAPTURE_DENIED=<start>-<end>` (milliseconds after the host
+/// starts). Inside the window an open capture reports `AccessLost` and new
+/// ones are refused, as on a lock screen.
+#[cfg(windows)]
+struct HostSource {
+    started: std::time::Instant,
+    denied: Option<(std::time::Duration, std::time::Duration)>,
+}
+
+#[cfg(windows)]
+impl HostSource {
+    fn from_env() -> Self {
+        use std::time::Duration;
+        let denied = std::env::var("ADDESK_SIMULATE_CAPTURE_DENIED").ok().and_then(|v| {
+            let (a, b) = v.split_once('-')?;
+            Some((
+                Duration::from_millis(a.trim().parse().ok()?),
+                Duration::from_millis(b.trim().parse().ok()?),
+            ))
+        });
+        if let Some((a, b)) = denied {
+            println!(
+                "ADdesk host: simulating refused capture from {} ms to {} ms",
+                a.as_millis(),
+                b.as_millis()
+            );
+        }
+        Self {
+            started: std::time::Instant::now(),
+            denied,
+        }
+    }
+
+    fn in_window(
+        started: std::time::Instant,
+        denied: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> bool {
+        denied.is_some_and(|(a, b)| (a..b).contains(&started.elapsed()))
+    }
+}
+
+/// A [`DxgiCapturer`](addesk_capture::DxgiCapturer) that reports `AccessLost`
+/// inside the simulated window.
+#[cfg(windows)]
+struct HostCapturer {
+    inner: addesk_capture::DxgiCapturer,
+    started: std::time::Instant,
+    denied: Option<(std::time::Duration, std::time::Duration)>,
+}
+
+#[cfg(windows)]
+impl addesk_capture::ScreenCapturer for HostCapturer {
+    fn next_frame(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<addesk_capture::Frame, addesk_capture::CaptureError> {
+        if HostSource::in_window(self.started, self.denied) {
+            return Err(addesk_capture::CaptureError::AccessLost);
+        }
+        self.inner.next_frame(timeout)
+    }
+}
+
+#[cfg(windows)]
+impl addesk_capture::resilient::CaptureSource for HostSource {
+    type Capturer = HostCapturer;
+    fn open(&mut self) -> Result<HostCapturer, addesk_capture::CaptureError> {
+        if Self::in_window(self.started, self.denied) {
+            return Err(addesk_capture::CaptureError::Unavailable(
+                "simulated (ADDESK_SIMULATE_CAPTURE_DENIED)".into(),
+            ));
+        }
+        Ok(HostCapturer {
+            inner: addesk_capture::DxgiCapturer::new()?,
+            started: self.started,
+            denied: self.denied,
+        })
+    }
+    fn first_picture(
+        &mut self,
+        c: &HostCapturer,
+    ) -> Result<addesk_capture::Frame, addesk_capture::CaptureError> {
+        let (w, h) = c.inner.size();
+        addesk_capture::grab_screen_gdi(w, h)
+    }
+}
+
 /// What happened to a frame offered to the transport.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,9 +563,14 @@ enum Sent {
 
 /// Captures and encodes frames, sending encoded H.264 to the transport.
 ///
-/// - The first picture comes from a GDI grab ([`initial_frame`]), because DXGI
+/// - Capture goes through [`ResilientCapture`](addesk_capture::resilient::ResilientCapture):
+///   if Windows refuses it (lock screen, display off, disconnected session) or
+///   drops it, the host keeps the last picture, retries, and resumes with a
+///   key frame when the screen is back. It never exits over that. If the
+///   resolution changed meanwhile, a new `ScreenInfo` goes to the viewer.
+/// - The first picture after (re)starting comes from a GDI grab, because DXGI
 ///   only reports changes: on a still screen a viewer would otherwise see
-///   nothing. The same happens after capture is lost.
+///   nothing.
 /// - It never blocks on the transport. If the queue is full (no viewer
 ///   connected yet, or it has fallen behind), the frame is not encoded and a
 ///   key frame is owed instead, so the viewer resumes from the *current*
@@ -490,14 +589,16 @@ enum Sent {
 ///   frame), retried every 100 ms until there is room.
 /// - About once a second, `HostStats` go to the viewer for its overlay.
 #[cfg(windows)]
-fn capture_encode_loop(
-    mut capturer: addesk_capture::DxgiCapturer,
+fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
+    mut capture: addesk_capture::resilient::ResilientCapture<S>,
+    mut announced: (u32, u32),
     video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mut force_key_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     stats_tx: tokio::sync::mpsc::UnboundedSender<addesk_core::proto::ControlMessage>,
     mut estimate_rx: tokio::sync::watch::Receiver<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use addesk_capture::{CaptureError, Frame, ScreenCapturer};
+    use addesk_capture::resilient::Captured;
+    use addesk_capture::Frame;
     use addesk_codec::{H264Encoder, VideoEncoder};
     use addesk_core::proto::ControlMessage;
     use addesk_core::transport::INITIAL_ESTIMATE_BPS;
@@ -513,14 +614,20 @@ fn capture_encode_loop(
     let mut encoder = H264Encoder::new(target, 60.0)?;
     let mut last_sharp_bytes: Option<u64> = None;
 
-    // `last` is the newest picture of the screen; `dirty` means it has not been
-    // sent yet; `need_key` means the next frame sent must be a key frame.
-    let mut last: Frame = initial_frame(&capturer)?;
-    if verbose {
-        eprintln!("host: first picture from a GDI grab ({}x{})", last.width, last.height);
-    }
-    let mut dirty = true;
+    // `last` is the newest picture of the screen (none until capture first
+    // works); `dirty` means it has not been sent yet; `need_key` means the next
+    // frame sent must be a key frame.
+    let mut last: Option<Frame> = None;
+    let mut dirty = false;
     let mut need_key = true;
+    // For logging once per change of state, not on every retry.
+    #[derive(PartialEq)]
+    enum Screen {
+        Starting,
+        Capturing,
+        Unavailable,
+    }
+    let mut screen = Screen::Starting;
     let mut last_change = Instant::now();
     let mut sharpened = false;
 
@@ -583,40 +690,63 @@ fn capture_encode_loop(
             }
         }
 
-        // ADDESK_SIMULATE_STILL=1 ignores every change DXGI reports, which is
-        // what a perfectly still screen looks like (for testing on a PC whose
-        // screen never stops moving).
-        let captured = if simulate_still {
-            std::thread::sleep(Duration::from_millis(100));
-            Err(CaptureError::Timeout)
-        } else {
-            capturer.next_frame(Duration::from_millis(100))
+        // Only a fatal capture error ends the loop; refusals are retried inside.
+        let captured = match capture.next(Duration::from_millis(100))? {
+            // ADDESK_SIMULATE_STILL=1 ignores every change DXGI reports, which
+            // is what a perfectly still screen looks like (for testing on a PC
+            // whose screen never stops moving).
+            Captured::Changed(_) if simulate_still => Captured::Unchanged,
+            other => other,
         };
         match captured {
-            Ok(frame) => {
-                let unchanged = last.width == frame.width && last.data == frame.data;
-                if !unchanged {
-                    last = frame;
-                    dirty = true;
-                    last_change = Instant::now();
-                    sharpened = false;
+            Captured::Fresh(frame) => {
+                if screen == Screen::Unavailable {
+                    println!("ADdesk host: screen available again; resuming");
                 }
-            }
-            Err(CaptureError::Timeout) => {} // screen unchanged
-            Err(CaptureError::AccessLost) => {
-                capturer = capturer.recreate()?;
-                last = initial_frame(&capturer)?;
+                if verbose {
+                    eprintln!("host: fresh picture from a GDI grab ({}x{})", frame.width, frame.height);
+                }
+                screen = Screen::Capturing;
+                if (frame.width, frame.height) != announced {
+                    announced = (frame.width, frame.height);
+                    println!("ADdesk host: screen is now {}x{}", frame.width, frame.height);
+                    let _ = stats_tx.send(ControlMessage::ScreenInfo {
+                        width: frame.width,
+                        height: frame.height,
+                    });
+                }
+                last = Some(frame);
                 dirty = true;
                 need_key = true;
                 last_change = Instant::now();
                 sharpened = false;
             }
-            Err(e) => return Err(e.into()),
+            Captured::Changed(frame) => {
+                let unchanged = last
+                    .as_ref()
+                    .is_some_and(|l| l.width == frame.width && l.data == frame.data);
+                if !unchanged {
+                    last = Some(frame);
+                    dirty = true;
+                    last_change = Instant::now();
+                    sharpened = false;
+                }
+            }
+            Captured::Unchanged => {}
+            Captured::Unavailable => {
+                if screen != Screen::Unavailable {
+                    println!(
+                        "ADdesk host: screen unavailable ({}); keeping the last picture and retrying",
+                        capture.reason().unwrap_or("unknown reason")
+                    );
+                    screen = Screen::Unavailable;
+                }
+            }
         }
 
         // Send whatever is owed: a new picture, or a key frame.
-        if dirty || need_key {
-            match offer(&mut encoder, &last, need_key, &mut win)? {
+        if let Some(last) = last.as_ref().filter(|_| dirty || need_key) {
+            match offer(&mut encoder, last, need_key, &mut win)? {
                 Sent::Yes => {
                     dirty = false;
                     need_key = false;
@@ -631,17 +761,18 @@ fn capture_encode_loop(
                 Sent::Busy => need_key = true,
                 Sent::Closed => break,
             }
-        } else if !sharpened
-            && last_change.elapsed() >= SHARPEN_AFTER
-            && bitrate::sharp_allowed(estimate, last_sharp_bytes)
-        {
+        } else if let Some(last) = last.as_ref().filter(|_| {
+            !sharpened
+                && last_change.elapsed() >= SHARPEN_AFTER
+                && bitrate::sharp_allowed(estimate, last_sharp_bytes)
+        }) {
             // Still for a moment, and the link can take it: send one sharp key
             // frame, then go back to the normal bitrate. If there is no room,
             // or the link is too slow just now, try again next time round.
             encoder.set_bitrate(bitrate::sharp_bitrate(target))?;
             encoder.force_key_frame();
             let (bytes_before, t) = (win.bytes, Instant::now());
-            let sent = offer(&mut encoder, &last, true, &mut win)?;
+            let sent = offer(&mut encoder, last, true, &mut win)?;
             encoder.set_bitrate(target)?;
             match sent {
                 Sent::Yes => {

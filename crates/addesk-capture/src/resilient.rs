@@ -46,10 +46,13 @@ pub struct ResilientCapture<S: CaptureSource> {
 }
 
 impl<S: CaptureSource> ResilientCapture<S> {
-    /// Retries start at 250 ms apart and slow to every 2 s, so capture resumes
-    /// within ~2 s of the screen coming back without spinning while it is away.
+    /// Retries start at 250 ms apart and slow to once a second, so capture
+    /// resumes within ~1 s of the screen coming back. (Measured: with a 2 s cap
+    /// a retry that just missed the end of a refusal cost a full 2 s. Each
+    /// attempt costs ~50-65 ms, as it creates a GPU device, so once a second is
+    /// ~6% of one core while the screen is away.)
     pub fn new(source: S) -> Self {
-        Self::with_backoff(source, Duration::from_millis(250), Duration::from_secs(2))
+        Self::with_backoff(source, Duration::from_millis(250), Duration::from_secs(1))
     }
 
     pub fn with_backoff(source: S, min_backoff: Duration, max_backoff: Duration) -> Self {
