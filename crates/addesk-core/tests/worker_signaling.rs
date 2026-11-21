@@ -115,7 +115,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
         let mut enc = H264Encoder::new(2_000_000, 30.0).unwrap();
         let f = frame(320, 240);
         for i in 0..1500u32 {
-            if video_tx.send(enc.encode(&f, i == 0).unwrap().data).await.is_err() {
+            if video_tx.send(enc.encode(&f, i % 30 == 0).unwrap().data).await.is_err() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

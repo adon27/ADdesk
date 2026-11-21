@@ -13,6 +13,7 @@
 slint::include_modules!();
 
 mod bitrate;
+mod connect;
 mod stats;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,57 +45,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| "loopback-snapshot.png".to_string());
             run_snapshot(&path)
         }
-        "host" => run_host_app(false),
-        // A host that also shows the latency probe's square on this screen.
-        "probe-host" => run_host_app(true),
+        // Reachable by ADdesk ID through the signaling Worker (ADDESK_SERVER).
+        "host" => run_host_app(HostMode::Id),
+        // Reachable by IP on the LAN only (phase 1 behaviour).
+        "host-lan" => run_host_app(HostMode::Lan),
+        // A LAN host that also shows the latency probe's square on this screen.
+        "probe-host" => run_host_app(HostMode::ProbeLan),
         "view" => {
-            let Some(ip_arg) = std::env::args().nth(2) else {
-                eprintln!("usage: addesk-desktop view <host-ip>");
-                std::process::exit(2);
-            };
-            let ip: std::net::IpAddr = match ip_arg.parse() {
-                Ok(ip) => ip,
-                Err(_) => {
-                    eprintln!("not a valid IP address: {ip_arg}");
-                    std::process::exit(2);
-                }
-            };
-            run_view_app(ip)
+            // An ADdesk ID ("123 456 789", quoted, or 123456789) or a LAN IP.
+            let target = target_arg(2, "usage: addesk-desktop view <ID or host-ip>");
+            run_view_app(target)
         }
         "view-snapshot" => {
             // Connect as a viewer, save the first decoded frame to a PNG, exit.
             // Headless proof that the host->WebRTC->viewer path delivers a real
             // picture, without needing a visible window.
-            let Some(ip_arg) = std::env::args().nth(2) else {
-                eprintln!("usage: addesk-desktop view-snapshot <host-ip> [path]");
-                std::process::exit(2);
-            };
-            let ip: std::net::IpAddr = match ip_arg.parse() {
-                Ok(ip) => ip,
-                Err(_) => {
-                    eprintln!("not a valid IP address: {ip_arg}");
-                    std::process::exit(2);
-                }
-            };
+            let target = target_arg(2, "usage: addesk-desktop view-snapshot <ID or host-ip> [path]");
             let path = std::env::args()
                 .nth(3)
                 .unwrap_or_else(|| "view-snapshot.png".to_string());
-            run_view_snapshot(ip, &path)
+            run_view_snapshot(target, &path)
         }
         "inject-selftest" => run_inject_selftest(),
         "latency-probe" => {
             // Measures click-to-picture latency and frame rate against a host
             // running `probe-host` (on this PC or another; see run_latency_probe).
             // Without an IP it uses this PC's own address.
-            let ip_arg = std::env::args().nth(2).unwrap_or_else(|| local_ipv4().to_string());
-            let ip: std::net::IpAddr = match ip_arg.parse() {
-                Ok(ip) => ip,
-                Err(_) => {
-                    eprintln!("not a valid IP address: {ip_arg}");
-                    std::process::exit(2);
-                }
-            };
-            run_latency_probe(ip)
+            if std::env::args().nth(2).is_none() {
+                run_latency_probe(connect::Target::Lan(local_ipv4()))
+            } else {
+                run_latency_probe(target_arg(2, "usage: addesk-desktop latency-probe [host-ip]"))
+            }
         }
         "info" => {
             println!(
@@ -106,8 +87,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => {
             eprintln!(
-                "unknown mode `{other}`. try: host | view <ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ip> [path] | inject-selftest | info"
+                "unknown mode `{other}`. try: host | host-lan | view <ID or ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ID or ip> [path] | inject-selftest | info"
             );
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The connection target in argument `n` (an ID or an IP), or exits with
+/// `usage`.
+fn target_arg(n: usize, usage: &str) -> connect::Target {
+    let Some(arg) = std::env::args().nth(n) else {
+        eprintln!("{usage}");
+        std::process::exit(2);
+    };
+    // An ID may be typed as three separate words: `view 123 456 789`.
+    let rest: Vec<String> = std::env::args().skip(n).collect();
+    let joined = rest.join(" ");
+    match connect::Target::parse(&arg).or_else(|e| {
+        let first3: String = rest.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+        connect::Target::parse(&first3).map_err(|_| e)
+    }) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e} (got: {joined})");
             std::process::exit(2);
         }
     }
@@ -162,15 +165,16 @@ fn viewer_password() -> std::io::Result<String> {
     Ok(line.trim().to_string())
 }
 
-/// A viewer session with LAN signaling: connects to the host's IP, then runs.
+/// A viewer session: reaches the host (by ID through the Worker, or by IP on
+/// the LAN), then runs.
 #[cfg(windows)]
-async fn run_viewer_lan(
-    host: std::net::SocketAddr,
+async fn run_viewer_to(
+    target: connect::Target,
     local_ip: std::net::IpAddr,
     handles: addesk_core::transport::ViewerHandles,
-) -> Result<(), addesk_core::transport::TransportError> {
-    let link = addesk_core::signal::lan::connect(host).await?;
-    addesk_core::transport::run_viewer(link, local_ip, handles).await
+) -> Result<(), String> {
+    let link = connect::viewer_link(&target).await?;
+    addesk_core::transport::run_viewer(link, local_ip, handles).await.map_err(|e| e.to_string())
 }
 
 /// Best-effort discovery of this machine's primary LAN IPv4 address. Opens a UDP
@@ -398,19 +402,21 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // ---------------------------------------------------------------------------
-// Host: share this screen over the LAN (headless console).
+// Host: share this screen, by ADdesk ID or on the LAN (headless console).
 // ---------------------------------------------------------------------------
 
-/// Runs the host: captures and encodes the screen, and serves one viewer over
-/// WebRTC. Capture/encode runs on a dedicated thread. The transport runs on a
-/// tokio runtime on this thread, or, with `probe`, on another thread while this
-/// one shows the latency probe's square ([`run_probe_target`]).
+/// Runs the host: captures and encodes the screen, and serves viewers over
+/// WebRTC, one after another. Capture/encode runs on a dedicated thread. The
+/// transport runs on a tokio runtime on this thread, or, for the probe, on
+/// another thread while this one shows the probe's square ([`run_probe_target`]).
 #[cfg(windows)]
-fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_capture::resilient::ResilientCapture;
     use addesk_core::proto::ControlMessage;
-    use addesk_core::transport::{run_host, HostHandles};
+    use addesk_core::transport::{run_host_session, HostHandles};
     use tokio::sync::mpsc;
+
+    let probe = mode == HostMode::ProbeLan;
 
     let ip = local_ipv4();
 
@@ -450,19 +456,23 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("ADdesk host: sharing a {width}x{height} screen");
     println!("ADdesk host: connection password:  {}", group_password(&password));
-    if probe {
-        println!("ADdesk host: latency probe square shown; on the other PC run:  addesk-desktop latency-probe {ip}");
-    } else {
-        println!("ADdesk host: on the other PC run:  addesk-desktop view {ip}");
+    match mode {
+        HostMode::ProbeLan => {
+            println!("ADdesk host: latency probe square shown; on the other PC run:  addesk-desktop latency-probe {ip}");
+            println!("ADdesk host: waiting for a viewer on {ip}:{SIGNALING_PORT} ...");
+        }
+        HostMode::Lan => {
+            println!("ADdesk host: on the other PC run:  addesk-desktop view {ip}");
+            println!("ADdesk host: waiting for viewers on {ip}:{SIGNALING_PORT} ...");
+        }
+        // The ID is printed once registered (below).
+        HostMode::Id => {}
     }
-    println!("ADdesk host: waiting for a viewer on {ip}:{SIGNALING_PORT} ...");
 
     // Encoded frames flow capture-thread -> transport; key-frame requests flow
     // transport -> capture-thread.
     let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(4);
     let (force_key_tx, force_key_rx) = mpsc::unbounded_channel::<()>();
-    // Input events flow transport -> injector thread.
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<addesk_core::proto::InputEvent>();
     // Host statistics flow capture-thread -> transport -> viewer.
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::unbounded_channel::<ControlMessage>();
     // Bandwidth estimate flows transport -> capture-thread (latest value only).
@@ -481,46 +491,62 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
         })?;
 
-    // Injector thread: applies the viewer's mouse and keyboard on this machine.
-    // When the session ends the channel closes, and every key and button still
-    // held is released, so nothing is left stuck down.
-    std::thread::Builder::new()
-        .name("inject".to_string())
-        .spawn(move || {
-            use addesk_input::{InputInjector, WinInjector};
-            let mut injector = WinInjector::new();
-            while let Some(event) = input_rx.blocking_recv() {
-                if let Err(e) = injector.inject(event) {
-                    eprintln!("inject: {e}");
-                }
-            }
-            injector.release_all();
-        })?;
+    let mut handles = HostHandles {
+        video_rx,
+        force_keyframe_tx: force_key_tx,
+        // Replaced for each session (see `spawn_injector`).
+        input_tx: mpsc::unbounded_channel().0,
+        control_out_rx: ctrl_out_rx,
+        control_in_tx: ctrl_in_tx,
+        estimate_tx,
+        max_bitrate_bps: bitrate::PROBE_CEILING,
+        auth,
+    };
 
     let transport = move || -> Result<(), String> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
         rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT))
-                .await
-                .map_err(|e| e.to_string())?;
-            let link = addesk_core::signal::lan::accept(&listener).await.map_err(|e| e.to_string())?;
-            run_host(
-                link,
-                ip,
-                (width, height),
-                HostHandles {
-                    video_rx,
-                    force_keyframe_tx: force_key_tx,
-                    input_tx,
-                    control_out_rx: ctrl_out_rx,
-                    control_in_tx: ctrl_in_tx,
-                    estimate_tx,
-                    max_bitrate_bps: bitrate::PROBE_CEILING,
-                    auth,
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())
+            // One viewer after another (a single one for the probe).
+            let mut sessions: Box<dyn SessionSource> = match mode {
+                HostMode::Lan | HostMode::ProbeLan => {
+                    let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Box::new(LanSessions(listener))
+                }
+                HostMode::Id => {
+                    let identity = connect::identity()?;
+                    let id = connect::register(&identity).await?;
+                    let server = connect::server_url();
+                    let signaling = addesk_core::signal::worker::HostSignaling::connect(&server, identity, id.clone())
+                        .await
+                        .map_err(|e| connect::explain(&e, &server))?;
+                    println!("ADdesk host: online via {server}");
+                    println!("ADdesk host: ADdesk ID:            {}", id.grouped());
+                    println!("ADdesk host: on the other PC run:  addesk-desktop view {}", id.grouped());
+                    println!("ADdesk host: waiting for viewers ...");
+                    Box::new(signaling)
+                }
+            };
+            loop {
+                let Some(mut link) = sessions.next().await? else {
+                    return Err("the ADdesk server no longer accepts this host".into());
+                };
+                link.policy = connect::policy();
+                // A fresh injector per session: when the session ends its
+                // channel closes and every key still held is released.
+                handles.input_tx = spawn_injector()?;
+                let result = run_host_session(link, ip, (width, height), &mut handles).await;
+                handles.input_tx = mpsc::unbounded_channel().0;
+                match result {
+                    Ok(()) => println!("ADdesk host: session ended"),
+                    Err(e) => println!("ADdesk host: session ended: {e}"),
+                }
+                if matches!(mode, HostMode::ProbeLan) {
+                    return Ok(());
+                }
+                println!("ADdesk host: waiting for the next viewer ...");
+            }
         })
     };
 
@@ -540,9 +566,59 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
         drop((probe_to_viewer, ctrl_in_rx));
         transport()?;
     }
-
-    println!("ADdesk host: session ended");
     Ok(())
+}
+
+/// How the host is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostMode {
+    /// By ADdesk ID, through the signaling Worker (`host`).
+    Id,
+    /// By IP address on a LAN (`host-lan`).
+    Lan,
+    /// LAN, one session, with the latency probe's square (`probe-host`).
+    ProbeLan,
+}
+
+/// Where the host's viewers come from, one session at a time.
+trait SessionSource: Send {
+    fn next(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<addesk_core::signal::SignalLink>, String>> + Send + '_>>;
+}
+
+struct LanSessions(tokio::net::TcpListener);
+
+impl SessionSource for LanSessions {
+    fn next(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<addesk_core::signal::SignalLink>, String>> + Send + '_>> {
+        Box::pin(async move { addesk_core::signal::lan::accept(&self.0).await.map(Some).map_err(|e| e.to_string()) })
+    }
+}
+
+impl SessionSource for addesk_core::signal::worker::HostSignaling {
+    fn next(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<addesk_core::signal::SignalLink>, String>> + Send + '_>> {
+        Box::pin(async move { Ok(self.next_session().await) })
+    }
+}
+
+/// Starts a thread that applies one session's mouse and keyboard on this
+/// machine. When the returned sender is dropped, every key and button still
+/// held is released, so nothing is left stuck down.
+#[cfg(windows)]
+fn spawn_injector() -> Result<tokio::sync::mpsc::UnboundedSender<addesk_core::proto::InputEvent>, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<addesk_core::proto::InputEvent>();
+    std::thread::Builder::new()
+        .name("inject".to_string())
+        .spawn(move || {
+            use addesk_input::{InputInjector, WinInjector};
+            let mut injector = WinInjector::new();
+            while let Some(event) = rx.blocking_recv() {
+                if let Err(e) = injector.inject(event) {
+                    eprintln!("inject: {e}");
+                }
+            }
+            injector.release_all();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(tx)
 }
 
 /// How long the screen must be unchanged before the sharp frame is sent.
@@ -911,8 +987,9 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 /// in a Slint window. The transport runs on a tokio runtime on one thread; a
 /// decode thread turns received frames into images for the UI.
 #[cfg(windows)]
-fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
+    let target = host_ip.clone();
     use addesk_core::transport::ViewerHandles;
     use tokio::sync::mpsc;
 
@@ -988,8 +1065,8 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                     return;
                 }
             };
-            let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-            if let Err(e) = rt.block_on(run_viewer_lan(
+            let addr = target.clone();
+            if let Err(e) = rt.block_on(run_viewer_to(
                 addr,
                 local_ip,
                 ViewerHandles {
@@ -1109,10 +1186,11 @@ fn stats_loop(
 /// and returns. Used to verify the host->viewer path end to end without a window.
 #[cfg(windows)]
 fn run_view_snapshot(
-    host_ip: std::net::IpAddr,
+    host_ip: connect::Target,
     path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
+    let target = host_ip.clone();
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::transport::ViewerHandles;
     use std::time::Duration;
@@ -1168,8 +1246,8 @@ fn run_view_snapshot(
                 return;
             }
         };
-        let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-        if let Err(e) = rt.block_on(run_viewer_lan(
+        let addr = target.clone();
+        if let Err(e) = rt.block_on(run_viewer_to(
             addr,
             local_ip,
             ViewerHandles {
@@ -1317,8 +1395,9 @@ fn run_probe_target(
 ///
 /// Note: it moves the host PC's pointer onto the square and clicks it.
 #[cfg(windows)]
-fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+fn run_latency_probe(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
+    let target = host_ip.clone();
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::proto::{ControlMessage, InputEvent, MouseButton};
     use addesk_core::transport::{NetStats, ViewerHandles};
@@ -1374,8 +1453,8 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
             Ok(rt) => rt,
             Err(e) => return eprintln!("probe: runtime: {e}"),
         };
-        let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-        if let Err(e) = rt.block_on(run_viewer_lan(
+        let addr = target.clone();
+        if let Err(e) = rt.block_on(run_viewer_to(
             addr,
             local_ip,
             ViewerHandles {
@@ -1435,7 +1514,7 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
             }
             if Instant::now() > deadline {
                 return Err(match heard.screen {
-                    None => format!("no connection to {host_ip}:{SIGNALING_PORT} — is `addesk-desktop probe-host` running there?"),
+                    None => format!("no connection to {host_ip} — is `addesk-desktop probe-host` running there?"),
                     Some(_) => "connected, but the host shows no probe square — run `addesk-desktop probe-host` (not `host`) on the host PC".into(),
                 });
             }
@@ -1634,7 +1713,7 @@ fn sample_luma(frame: &addesk_capture::Frame, x: u32, y: u32) -> Option<f32> {
 }
 
 #[cfg(not(windows))]
-fn run_latency_probe(_host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+fn run_latency_probe(_host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("latency-probe is Windows-only in phase 1");
     std::process::exit(1);
 }
@@ -1647,7 +1726,7 @@ fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(windows))]
 fn run_view_snapshot(
-    _host_ip: std::net::IpAddr,
+    _host_ip: connect::Target,
     _path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("view-snapshot is Windows-only in phase 1");
@@ -1661,13 +1740,13 @@ fn run_snapshot(_path: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(windows))]
-fn run_host_app(_probe: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_host_app(_mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("host needs the Windows DXGI capturer; not available on this platform yet");
     std::process::exit(1);
 }
 
 #[cfg(not(windows))]
-fn run_view_app(_host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+fn run_view_app(_host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     // The viewer could run on other platforms later; it needs no capturer, only
     // a decoder and a window. Gated for now to keep phase 1 Windows-only.
     eprintln!("view is Windows-only in phase 1");

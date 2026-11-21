@@ -390,10 +390,22 @@ pub fn use_1ms_timers() {
 /// `advertise_ip` is the address the viewer can reach this host at (the UDP ICE
 /// candidate uses it). `screen_size` is announced to the viewer as `ScreenInfo`.
 pub async fn run_host(
-    mut signal: SignalLink,
+    signal: SignalLink,
     advertise_ip: IpAddr,
     screen_size: (u32, u32),
     mut handles: HostHandles,
+) -> Result<(), TransportError> {
+    run_host_session(signal, advertise_ip, screen_size, &mut handles).await
+}
+
+/// [`run_host`] with borrowed handles, so a host can serve one viewer after
+/// another with the same capture pipeline (the app swaps `input_tx` per
+/// session so each session's held keys are released when it ends).
+pub async fn run_host_session(
+    mut signal: SignalLink,
+    advertise_ip: IpAddr,
+    screen_size: (u32, u32),
+    handles: &mut HostHandles,
 ) -> Result<(), TransportError> {
     install_crypto();
 
@@ -474,6 +486,8 @@ pub async fn run_host(
     // and when anything last arrived (for SILENCE).
     let mut disconnected_since: Option<Instant> = None;
     let mut last_rx = Instant::now();
+    // After the password check: send nothing until a key frame.
+    let mut awaiting_keyframe = false;
 
     loop {
         pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent, false).await;
@@ -568,6 +582,10 @@ pub async fn run_host(
                                         // a key frame of the current picture.
                                         while handles.video_rx.try_recv().is_ok() {}
                                         let _ = handles.force_keyframe_tx.send(());
+                                        // A frame already being encoded can still
+                                        // arrive first; it depends on frames this
+                                        // viewer never got. Send from the key frame on.
+                                        awaiting_keyframe = true;
                                     }
                                     Err(e) => {
                                         tracing::info!("host: password check failed: {e}");
@@ -755,7 +773,14 @@ pub async fn run_host(
             }
             maybe = handles.video_rx.recv(), if authed => {
                 match maybe {
-                    Some(data) => write_video(&mut rtc, mid, start, data),
+                    Some(data) => {
+                        if awaiting_keyframe && !is_h264_keyframe(&data) {
+                            tracing::debug!("host: dropped a frame from before the key frame");
+                        } else {
+                            awaiting_keyframe = false;
+                            write_video(&mut rtc, mid, start, data);
+                        }
+                    }
                     None => {
                         tracing::info!("host: capture ended");
                         return Ok(());
@@ -1227,6 +1252,26 @@ fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 
 /// Writes one encoded H.264 frame to the video track. str0m packetizes the
 /// Annex B data into RTP and detects key frames from the bitstream itself.
+/// Whether an Annex B H.264 access unit starts a new picture on its own: it
+/// holds an IDR slice (NAL type 5) or a sequence parameter set (type 7, which
+/// OpenH264 sends with each IDR).
+fn is_h264_keyframe(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        // Start codes are 00 00 01 or 00 00 00 01.
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let nal_type = data[i + 3] & 0x1f;
+            if nal_type == 5 || nal_type == 7 {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn write_video(rtc: &mut Rtc, mid: Mid, start: Instant, data: Vec<u8>) {
     let Some(writer) = rtc.writer(mid) else {
         return;
@@ -1267,6 +1312,20 @@ mod tests {
     use std::time::Duration;
 
     const TEST_PASSWORD: &str = "k7m2p9xq";
+
+    #[test]
+    fn key_frames_are_told_apart_in_real_encoder_output() {
+        let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+        let f = solid_frame(320, 240);
+        let first = enc.encode(&f, false).unwrap().data; // the first is always a key frame
+        let next = enc.encode(&f, false).unwrap().data;
+        let forced = enc.encode(&f, true).unwrap().data;
+        assert!(is_h264_keyframe(&first), "first frame not seen as a key frame");
+        assert!(!is_h264_keyframe(&next), "a P frame seen as a key frame");
+        assert!(is_h264_keyframe(&forced), "a forced key frame not seen");
+        assert!(!is_h264_keyframe(&[]));
+        assert!(!is_h264_keyframe(&[0, 0, 1]));
+    }
 
     /// What a session with given passwords did, seen from both ends.
     struct Outcome {
@@ -1327,7 +1386,7 @@ mod tests {
             let f = solid_frame(320, 240);
             for i in 0..1000u32 {
                 let _ = itx.send(InputEvent::Key { hid_usage: 0x04, pressed: i % 2 == 0 });
-                if video_tx.send(enc.encode(&f, i == 0).unwrap().data).await.is_err() {
+                if video_tx.send(enc.encode(&f, i % 30 == 0).unwrap().data).await.is_err() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1647,7 +1706,7 @@ mod tests {
                 for px in f.data.chunks_exact_mut(4).skip((i as usize * 997) % 200_000).take(20_000) {
                     px[1] = (i * 7) as u8;
                 }
-                let e = enc.encode(&f, i == 0).unwrap();
+                let e = enc.encode(&f, i % 30 == 0).unwrap();
                 if video_tx.blocking_send(e.data).is_err() {
                     break;
                 }
@@ -1748,7 +1807,7 @@ mod tests {
             let frame = solid_frame(320, 240);
             // Keep feeding for the whole test (it aborts the tasks at the end).
             for i in 0..1500u32 {
-                let e = enc.encode(&frame, i == 0).unwrap();
+                let e = enc.encode(&frame, i % 30 == 0).unwrap();
                 if video_tx.send(e.data).await.is_err() {
                     break;
                 }

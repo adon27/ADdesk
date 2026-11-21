@@ -192,7 +192,7 @@ async fn a_session_works_with_only_relayed_candidates() {
         let f = frame(320, 240);
         for i in 0..1500u32 {
             let _ = itx.send(InputEvent::Key { hid_usage: 0x04, pressed: i % 2 == 0 });
-            if video_tx.send(enc.encode(&f, i == 0).unwrap().data).await.is_err() {
+            if video_tx.send(enc.encode(&f, i % 30 == 0).unwrap().data).await.is_err() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
