@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod input;
+pub mod account;
 pub mod signal;
 
 /// Version of the session protocol. Both ends must agree on it.

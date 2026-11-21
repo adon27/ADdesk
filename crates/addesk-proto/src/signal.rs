@@ -286,7 +286,7 @@ pub fn from_json<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, serde_json:
 }
 
 /// base64url (no padding) for fixed-size byte arrays.
-mod b64 {
+pub(crate) mod b64 {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde::de::Error;
@@ -306,7 +306,7 @@ mod b64 {
 }
 
 /// base64url (no padding) for variable-length bytes.
-mod b64_vec {
+pub(crate) mod b64_vec {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde::de::Error;
