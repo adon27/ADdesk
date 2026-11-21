@@ -9,8 +9,13 @@ export default defineConfig({
       return {
         wrangler: { configPath: "./wrangler.jsonc" },
         miniflare: {
-          // Test-only binding, applied by test/apply-migrations.ts.
-          bindings: { TEST_MIGRATIONS: migrations },
+          // Test-only bindings: the migrations (applied by
+          // test/apply-migrations.ts) and fixed account secrets.
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            ACCOUNT_PEPPER: "test-pepper-not-secret",
+            SALT_SECRET: "test-salt-secret-not-secret",
+          },
         },
       };
     }),

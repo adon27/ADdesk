@@ -114,6 +114,11 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
     this.left(ws);
   }
 
+  /** RPC: whether this ID's host is connected (for the account's device list). */
+  async hostOnline(): Promise<boolean> {
+    return this.sockets("host").length > 0;
+  }
+
   /** Closes connections that never said hello in time. */
   override async alarm(): Promise<void> {
     const now = Date.now();
@@ -154,6 +159,13 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
       }
       this.attach(ws, { state: "host", target, device });
       send(ws, serverMessage.welcome());
+      // For the account's device list: when this device was last online.
+      // After the pairing step above, so the await cannot break it.
+      try {
+        await this.env.DB.prepare("UPDATE account_devices SET last_seen_at = ? WHERE device_id = ?").bind(Date.now(), device).run();
+      } catch (e) {
+        console.error("last-seen update failed:", e);
+      }
       return;
     }
 

@@ -2,13 +2,17 @@
 //
 //   POST /v1/devices              register a public key, get its 9-digit ID
 //   GET  /v1/devices/{id}/ws      WebSocket to that ID's DeviceRoom
+//   *    /v1/account/...          ADdesk accounts (account/index.ts)
 //   GET  /                        health check
 //
-// The protocol is documented in crates/addesk-proto/src/signal.rs.
+// The protocols are documented in crates/addesk-proto/src/signal.rs and
+// account.rs.
 
+import { handleAccount } from "./account";
 import { ProtocolError, isDeviceId, parseRegisterRequest } from "./protocol";
 import { register } from "./registry";
 
+export { AccountGuard } from "./account/guard";
 export { DeviceRoom } from "./room";
 
 /** Registration bodies are tiny; anything bigger is refused unread. */
@@ -44,6 +48,10 @@ export default {
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (url.pathname === "/") return new Response("addesk-signal\n");
+
+    if (url.pathname === "/v1/account" || url.pathname.startsWith("/v1/account/")) {
+      return handleAccount(request, env, url.pathname);
+    }
 
     if (parts[0] === "v1" && parts[1] === "devices") {
       if (parts.length === 2) {

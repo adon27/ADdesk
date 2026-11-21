@@ -16,10 +16,20 @@
     }
   ],
   "durable_objects": {
-    "bindings": [{ "name": "DEVICE", "class_name": "DeviceRoom" }]
+    "bindings": [
+      { "name": "DEVICE", "class_name": "DeviceRoom" },
+      // One per email address: failed sign-ins back off, then lock out.
+      { "name": "ACCOUNT_GUARD", "class_name": "AccountGuard" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DeviceRoom"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["DeviceRoom"] },
+    { "tag": "v2", "new_sqlite_classes": ["AccountGuard"] }
+  ]
   // Secrets (set with `wrangler secret put`, never in this file):
   //   TURN_KEY_ID, TURN_KEY_API_TOKEN  Cloudflare Realtime TURN key. Without
   //   them, sessions get STUN only.
+  //   ACCOUNT_PEPPER, SALT_SECRET      Random keys for accounts (phase 3).
+  //   Without them the account endpoints refuse to work. Locally they come
+  //   from .dev.vars (not committed).
 }
