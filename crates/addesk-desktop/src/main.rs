@@ -12,6 +12,7 @@
 // The window is defined in `ui/main.slint` and compiled by `build.rs`.
 slint::include_modules!();
 
+mod account_cli;
 mod bitrate;
 mod connect;
 mod stats;
@@ -67,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_view_snapshot(target, &path)
         }
         "inject-selftest" => run_inject_selftest(),
+        // The ADdesk account (phase 3): signup, login, status, devices, ...
+        "account" => account_cli::run(std::env::args().skip(2).collect()),
         "latency-probe" => {
             // Measures click-to-picture latency and frame rate against a host
             // running `probe-host` (on this PC or another; see run_latency_probe).
@@ -87,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => {
             eprintln!(
-                "unknown mode `{other}`. try: host | host-lan | view <ID or ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ID or ip> [path] | inject-selftest | info"
+                "unknown mode `{other}`. try: host | host-lan | account <command> | view <ID or ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ID or ip> [path] | inject-selftest | info"
             );
             std::process::exit(2);
         }
@@ -518,11 +521,13 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
                     let identity = connect::identity()?;
                     let id = connect::register(&identity).await?;
                     let server = connect::server_url();
+                    let account = account_cli::account_line(identity.clone(), id.clone()).await;
                     let signaling = addesk_core::signal::worker::HostSignaling::connect(&server, identity, id.clone())
                         .await
                         .map_err(|e| connect::explain(&e, &server))?;
                     println!("ADdesk host: online via {server}");
                     println!("ADdesk host: ADdesk ID:            {}", id.grouped());
+                    println!("ADdesk host: {account}");
                     println!("ADdesk host: on the other PC run:  addesk-desktop view {}", id.grouped());
                     println!("ADdesk host: waiting for viewers ...");
                     Box::new(signaling)
