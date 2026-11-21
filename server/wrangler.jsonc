@@ -9,9 +9,9 @@
     {
       "binding": "DB",
       "database_name": "addesk",
-      // Placeholder until the real database is made in task 9
-      // (`wrangler d1 create addesk` prints the ID to put here).
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // Made with `wrangler d1 create addesk` (2026-11-21). An identifier,
+      // not a secret: access needs the account's credentials.
+      "database_id": "d14c5e16-fc9f-46e7-b1ec-07a52ef146ed",
       "migrations_dir": "migrations"
     }
   ],

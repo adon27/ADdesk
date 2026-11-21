@@ -27,9 +27,8 @@ use addesk_proto::signal::{
 use super::SignalLink;
 use crate::identity::DeviceIdentity;
 
-/// The deployed Worker. A placeholder until it is deployed (task 9), when the
-/// real `*.workers.dev` address is known. Overridden by `ADDESK_SERVER`.
-pub const DEFAULT_SERVER: &str = "https://addesk-signal.workers.dev";
+/// The deployed Worker (phase 2 task 9). Overridden by `ADDESK_SERVER`.
+pub const DEFAULT_SERVER: &str = "https://addesk-signal.adon-dominic.workers.dev";
 
 /// How long to wait for the server at each step of connecting.
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
