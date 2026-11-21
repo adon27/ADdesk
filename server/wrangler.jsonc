@@ -1,0 +1,25 @@
+// ADdesk signaling Worker. See README.md.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "addesk-signal",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-15",
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "addesk",
+      // Placeholder until the real database is made in task 9
+      // (`wrangler d1 create addesk` prints the ID to put here).
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "DEVICE", "class_name": "DeviceRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DeviceRoom"] }]
+  // Secrets (set with `wrangler secret put`, never in this file):
+  //   TURN_KEY_ID, TURN_KEY_API_TOKEN  Cloudflare Realtime TURN key. Without
+  //   them, sessions get STUN only.
+}

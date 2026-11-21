@@ -19,14 +19,19 @@
 //!    [`ClientMessage::Hello`], signing [`auth_message`] with its device key.
 //! 4. The server replies [`ServerMessage::Welcome`], or an
 //!    [`ServerMessage::Error`] and closes.
-//! 5. When a viewer has joined a host, both get [`ServerMessage::PeerJoined`].
-//!    A viewer whose host is not connected gets `Error { code: HostOffline }`.
+//! 5. When a viewer has joined a host, both get [`ServerMessage::PeerJoined`],
+//!    with the STUN/TURN servers to use for this session. A viewer whose host
+//!    is not connected gets `Error { code: HostOffline }`.
 //! 6. Each side sends [`ClientMessage::Relay`]; the other side receives it as
 //!    [`ServerMessage::Relay`] with the same payload. When either side leaves,
 //!    the other gets [`ServerMessage::PeerLeft`].
 //!
 //! Binary values (keys, signatures, nonces, PAKE messages) are base64url
 //! without padding.
+//!
+//! Keepalive: a client may send the plain text `ping` (not JSON) at any time
+//! and gets the plain text `pong`. The server answers these without waking
+//! the Durable Object, so they cost nothing.
 
 use std::fmt;
 
@@ -163,8 +168,10 @@ pub enum ServerMessage {
     /// The `Hello` was accepted.
     Welcome,
     /// The other end of the session is here: to a host, a viewer arrived; to
-    /// a viewer, it has reached the host.
-    PeerJoined,
+    /// a viewer, it has reached the host. Carries the STUN and TURN servers
+    /// for this session, with short-lived TURN credentials when the server
+    /// has a TURN key (none in local testing).
+    PeerJoined { ice_servers: Vec<IceServer> },
     /// The other end of the session left.
     PeerLeft,
     /// A message from the other end of the session, passed through unchanged.
@@ -172,6 +179,17 @@ pub enum ServerMessage {
     /// Something went wrong. The server closes the connection after this
     /// unless the code says otherwise ([`ErrorCode::closes`]).
     Error { code: ErrorCode, message: String },
+}
+
+/// A STUN or TURN server, in the shape WebRTC's `RTCIceServer` uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IceServer {
+    /// `stun:host:port`, `turn:host:port?transport=udp`, `turns:...`.
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 /// Why the server refused something.
@@ -368,7 +386,32 @@ mod tests {
         m.insert("relay_pake", relay(PeerMessage::Pake { message: vec![0xff, 0x00, 0x10, 0x20, 0xfb] }));
         m.insert("challenge", Server(ServerMessage::Challenge { version: SIGNAL_VERSION, nonce: seq(0) }));
         m.insert("welcome", Server(ServerMessage::Welcome));
-        m.insert("peer_joined", Server(ServerMessage::PeerJoined));
+        m.insert(
+            "peer_joined",
+            Server(ServerMessage::PeerJoined {
+                ice_servers: vec![IceServer {
+                    urls: vec!["stun:stun.cloudflare.com:3478".into()],
+                    username: None,
+                    credential: None,
+                }],
+            }),
+        );
+        m.insert(
+            "peer_joined_with_turn",
+            Server(ServerMessage::PeerJoined {
+                ice_servers: vec![
+                    IceServer { urls: vec!["stun:stun.cloudflare.com:3478".into()], username: None, credential: None },
+                    IceServer {
+                        urls: vec![
+                            "turn:turn.cloudflare.com:3478?transport=udp".into(),
+                            "turns:turn.cloudflare.com:5349?transport=tcp".into(),
+                        ],
+                        username: Some("u-example".into()),
+                        credential: Some("c-example".into()),
+                    },
+                ],
+            }),
+        );
         m.insert("peer_left", Server(ServerMessage::PeerLeft));
         m.insert(
             "server_relay_answer",
