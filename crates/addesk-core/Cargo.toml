@@ -16,6 +16,13 @@ socket2 = "0.6"
 ed25519-dalek = "3"
 getrandom = "0.4"
 dirs = "7"
+# Signaling with the Worker (phase 2): one HTTP POST to register, then a
+# WebSocket. rustls with the OS certificate store; aws-lc-rs, as str0m uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+serde_json = "1"
 
 [dev-dependencies]
 addesk-capture.workspace = true

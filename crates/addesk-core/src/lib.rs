@@ -1,6 +1,7 @@
 //! Session logic: connection state, transport and authentication.
 
 pub mod identity;
+pub mod signal;
 pub mod transport;
 
 pub use addesk_proto as proto;

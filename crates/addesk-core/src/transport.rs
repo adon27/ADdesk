@@ -1,9 +1,13 @@
-//! LAN transport over WebRTC (`str0m`), driven by a `tokio` UDP loop.
+//! Transport over WebRTC (`str0m`), driven by a `tokio` UDP loop.
 //!
-//! Phase 1 keeps signaling trivial: the host listens on a TCP port and the
-//! viewer connects to its IP. They exchange one SDP offer/answer over that TCP
-//! connection (length-prefixed), then all media and control run over a single
-//! UDP socket as a normal WebRTC session — DTLS-SRTP encrypted end to end.
+//! Signaling comes in as a [`SignalLink`], from a LAN TCP connection or the
+//! Worker (`crate::signal`). The host sends an SDP offer, the viewer answers,
+//! and both **trickle** their ICE candidates: each is sent as its own message
+//! when it is found, rather than all inside the SDP. Today that is one host
+//! candidate each; STUN and TURN candidates (phase 2 task 6) take a while to
+//! gather and simply follow later. Then all media and control run over a
+//! single UDP socket as a normal WebRTC session, DTLS-SRTP encrypted end to end.
+//! If signaling ends after the connection is up, the session carries on.
 //!
 //! - The **host** is the offerer. It adds a reliable "control" data channel and
 //!   one send-only H.264 video track, then streams encoded frames.
@@ -19,9 +23,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Once;
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+
+use crate::signal::{PeerMessage, SignalLink};
 
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::ChannelId;
@@ -106,6 +111,10 @@ pub enum TransportError {
     Sdp(String),
     /// The offer had no changes to apply.
     NoChanges,
+    /// Signaling ended before the connection was up.
+    SignalingClosed,
+    /// No connection within [`CONNECT_TIMEOUT`].
+    ConnectTimeout,
 }
 
 impl std::fmt::Display for TransportError {
@@ -115,6 +124,33 @@ impl std::fmt::Display for TransportError {
             TransportError::Rtc(e) => write!(f, "rtc: {e}"),
             TransportError::Sdp(e) => write!(f, "sdp: {e}"),
             TransportError::NoChanges => write!(f, "no SDP changes to apply"),
+            TransportError::SignalingClosed => write!(f, "signaling ended before the connection was up"),
+            TransportError::ConnectTimeout => {
+                write!(f, "no connection within {} s", CONNECT_TIMEOUT.as_secs())
+            }
+        }
+    }
+}
+
+/// How long setting up a session may take, from the first signaling message
+/// to a working connection.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Adds a local candidate and trickles it to the other end.
+fn trickle_local(rtc: &mut Rtc, signal: &SignalLink, candidate: Candidate) {
+    // `None` means str0m already had an equivalent one.
+    if let Some(c) = rtc.add_local_candidate(candidate) {
+        let _ = signal.tx.send(PeerMessage::Candidate { candidate: c.to_sdp_string() });
+    }
+}
+
+/// Parses a trickled candidate; bad ones are logged and dropped.
+fn parse_remote_candidate(text: &str) -> Option<Candidate> {
+    match Candidate::from_sdp_string(text) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("ignored a bad remote candidate {text:?}: {e}");
+            None
         }
     }
 }
@@ -169,21 +205,18 @@ pub fn use_1ms_timers() {
     }
 }
 
-/// Runs the host: waits for one viewer on `listener`, negotiates, then streams
-/// video and serves the control channel until the connection ends.
+/// Runs the host for one viewer: negotiates over `signal`, then streams video
+/// and serves the control channel until the connection ends.
 ///
 /// `advertise_ip` is the address the viewer can reach this host at (the UDP ICE
 /// candidate uses it). `screen_size` is announced to the viewer as `ScreenInfo`.
 pub async fn run_host(
-    listener: TcpListener,
+    mut signal: SignalLink,
     advertise_ip: IpAddr,
     screen_size: (u32, u32),
     mut handles: HostHandles,
 ) -> Result<(), TransportError> {
     install_crypto();
-
-    let (mut tcp, peer) = listener.accept().await?;
-    tracing::info!("host: viewer connected from {peer}");
 
     let udp = bind_udp(SocketAddr::new(advertise_ip, 0))?;
     let udp_addr = SocketAddr::new(advertise_ip, udp.local_addr()?.port());
@@ -201,9 +234,6 @@ pub async fn run_host(
     // still); probe up to the host's ceiling.
     rtc.bwe()
         .set_bitrate(Bitrate::ZERO, Bitrate::bps(handles.max_bitrate_bps as u64));
-    let candidate =
-        Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
-    rtc.add_local_candidate(candidate);
 
     // Offer: a reliable control channel, a reliable input channel, and a
     // send-only H.264 track.
@@ -221,13 +251,20 @@ pub async fn run_host(
     let mut move_filter = MoveFilter::new();
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
     let (offer, pending) = change.apply().ok_or(TransportError::NoChanges)?;
+    let sent = signal.tx.send(PeerMessage::Offer { sdp: offer.to_sdp_string(), ice_restart: false });
+    sent.map_err(|_| TransportError::SignalingClosed)?;
 
-    write_frame(&mut tcp, offer.to_sdp_string().as_bytes()).await?;
-    let answer_bytes = read_frame(&mut tcp).await?;
-    let answer = SdpAnswer::from_sdp_string(&String::from_utf8_lossy(&answer_bytes))
-        .map_err(|e| TransportError::Sdp(e.to_string()))?;
-    rtc.sdp_api().accept_answer(pending, answer)?;
-    tracing::info!("host: negotiated; waiting for connection");
+    // Trickle ICE: candidates go out after the offer, one message each.
+    let candidate =
+        Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
+    trickle_local(&mut rtc, &signal, candidate);
+    let _ = signal.tx.send(PeerMessage::EndOfCandidates);
+
+    // Until the answer arrives, the offer is pending and remote candidates wait.
+    let mut pending = Some(pending);
+    let mut early_candidates: Vec<Candidate> = Vec::new();
+    let mut signal_open = true;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
 
     let start = Instant::now();
     let mut connected = false;
@@ -317,12 +354,49 @@ pub async fn run_host(
         if !rtc.is_alive() {
             break;
         }
+        if !connected && Instant::now() >= deadline {
+            return Err(TransportError::ConnectTimeout);
+        }
 
-        let sleep = precise_sleep_until(timeout);
+        // While connecting, also wake at the deadline.
+        let wake = if connected { timeout } else { timeout.min(deadline) };
+        let sleep = precise_sleep_until(wake);
         tokio::select! {
             _ = sleep => {
                 rtc.handle_input(Input::Timeout(Instant::now()))?;
             }
+            msg = signal.rx.recv(), if signal_open => match msg {
+                None => {
+                    signal_open = false;
+                    if !connected {
+                        return Err(TransportError::SignalingClosed);
+                    }
+                    tracing::info!("host: signaling ended; the session carries on");
+                }
+                Some(PeerMessage::Answer { sdp }) => match pending.take() {
+                    Some(p) => {
+                        let answer = SdpAnswer::from_sdp_string(&sdp)
+                            .map_err(|e| TransportError::Sdp(e.to_string()))?;
+                        rtc.sdp_api().accept_answer(p, answer)?;
+                        tracing::info!("host: negotiated; waiting for connection");
+                        for c in early_candidates.drain(..) {
+                            rtc.add_remote_candidate(c);
+                        }
+                    }
+                    None => tracing::warn!("host: ignored a second answer"),
+                },
+                Some(PeerMessage::Candidate { candidate }) => {
+                    if let Some(c) = parse_remote_candidate(&candidate) {
+                        if pending.is_some() {
+                            early_candidates.push(c);
+                        } else {
+                            rtc.add_remote_candidate(c);
+                        }
+                    }
+                }
+                Some(PeerMessage::EndOfCandidates) => {}
+                Some(other) => tracing::debug!("host: ignored signaling message {other:?}"),
+            },
             r = udp.recv_from(&mut buf) => {
                 let (n, source) = r?;
                 let destination = udp.local_addr()?;
@@ -350,21 +424,34 @@ pub async fn run_host(
     Ok(())
 }
 
-/// Runs the viewer: connects to the host, negotiates, then feeds received video
-/// and control messages back through `handles` until the connection ends.
+/// Runs the viewer: negotiates with the host over `signal`, then feeds received
+/// video and control messages back through `handles` until the connection ends.
 ///
 /// `local_ip` is this machine's address the host can reach (its ICE candidate).
 pub async fn run_viewer(
-    host_addr: SocketAddr,
+    mut signal: SignalLink,
     local_ip: IpAddr,
     mut handles: ViewerHandles,
 ) -> Result<(), TransportError> {
     install_crypto();
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
 
-    let mut tcp = TcpStream::connect(host_addr).await?;
-    let offer_bytes = read_frame(&mut tcp).await?;
-    let offer = SdpOffer::from_sdp_string(&String::from_utf8_lossy(&offer_bytes))
-        .map_err(|e| TransportError::Sdp(e.to_string()))?;
+    // The host speaks first, with its offer. Candidates normally follow it,
+    // but any that arrive first are kept.
+    let mut early_candidates: Vec<Candidate> = Vec::new();
+    let offer = loop {
+        let msg = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), signal.rx.recv())
+            .await
+            .map_err(|_| TransportError::ConnectTimeout)?;
+        match msg {
+            None => return Err(TransportError::SignalingClosed),
+            Some(PeerMessage::Offer { sdp, .. }) => {
+                break SdpOffer::from_sdp_string(&sdp).map_err(|e| TransportError::Sdp(e.to_string()))?;
+            }
+            Some(PeerMessage::Candidate { candidate }) => early_candidates.extend(parse_remote_candidate(&candidate)),
+            Some(other) => tracing::debug!("viewer: ignored signaling message {other:?} before the offer"),
+        }
+    };
 
     let udp = bind_udp(SocketAddr::new(local_ip, 0))?;
     let udp_addr = SocketAddr::new(local_ip, udp.local_addr()?.port());
@@ -375,16 +462,24 @@ pub async fn run_viewer(
         // PeerStats (RTT, loss) about once a second, for the overlay.
         .set_stats_interval(Some(std::time::Duration::from_secs(1)))
         .build(Instant::now());
-    let candidate =
-        Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
-    rtc.add_local_candidate(candidate);
 
     let answer = rtc
         .sdp_api()
         .accept_offer(offer)
         .map_err(|e| TransportError::Sdp(e.to_string()))?;
-    write_frame(&mut tcp, answer.to_sdp_string().as_bytes()).await?;
+    let sent = signal.tx.send(PeerMessage::Answer { sdp: answer.to_sdp_string() });
+    sent.map_err(|_| TransportError::SignalingClosed)?;
+    for c in early_candidates {
+        rtc.add_remote_candidate(c);
+    }
+    // Trickle ICE: our candidates follow the answer.
+    let candidate =
+        Candidate::host(udp_addr, "udp").map_err(|e| TransportError::Sdp(e.to_string()))?;
+    trickle_local(&mut rtc, &signal, candidate);
+    let _ = signal.tx.send(PeerMessage::EndOfCandidates);
     tracing::info!("viewer: negotiated; waiting for video");
+    let mut signal_open = true;
+    let mut connected = false;
 
     let mut video_mid: Option<Mid> = None;
     // The input channels' ids, learned when the host opens them.
@@ -403,7 +498,10 @@ pub async fn run_viewer(
                     udp.send_to(&t.contents, t.destination).await?;
                 }
                 Output::Event(event) => match event {
-                    Event::Connected => tracing::info!("viewer: connected"),
+                    Event::Connected => {
+                        connected = true;
+                        tracing::info!("viewer: connected");
+                    }
                     Event::ChannelOpen(id, label) if label == INPUT_LABEL => input_cid = Some(id),
                     Event::ChannelOpen(id, label) if label == MOVES_LABEL => moves_cid = Some(id),
                     Event::ChannelOpen(id, label) if label == CONTROL_LABEL => control_cid = Some(id),
@@ -450,11 +548,31 @@ pub async fn run_viewer(
             break;
         }
 
-        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(timeout));
+        if !connected && Instant::now() >= deadline {
+            return Err(TransportError::ConnectTimeout);
+        }
+        let wake = if connected { timeout } else { timeout.min(deadline) };
+        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(wake));
         tokio::select! {
             _ = sleep => {
                 rtc.handle_input(Input::Timeout(Instant::now()))?;
             }
+            msg = signal.rx.recv(), if signal_open => match msg {
+                None => {
+                    signal_open = false;
+                    if !connected {
+                        return Err(TransportError::SignalingClosed);
+                    }
+                    tracing::info!("viewer: signaling ended; the session carries on");
+                }
+                Some(PeerMessage::Candidate { candidate }) => {
+                    if let Some(c) = parse_remote_candidate(&candidate) {
+                        rtc.add_remote_candidate(c);
+                    }
+                }
+                Some(PeerMessage::EndOfCandidates) => {}
+                Some(other) => tracing::debug!("viewer: ignored signaling message {other:?}"),
+            },
             r = udp.recv_from(&mut buf) => {
                 let (n, source) = r?;
                 let destination = udp.local_addr()?;
@@ -580,29 +698,6 @@ fn send_input(rtc: &mut Rtc, cid: ChannelId, packet: &InputPacket) {
     }
 }
 
-/// Writes a length-prefixed frame (u32 little-endian length, then bytes).
-async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, data: &[u8]) -> std::io::Result<()> {
-    w.write_all(&(data.len() as u32).to_le_bytes()).await?;
-    w.write_all(data).await?;
-    w.flush().await
-}
-
-/// Reads a length-prefixed frame written by [`write_frame`].
-async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> {
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len).await?;
-    let n = u32::from_le_bytes(len) as usize;
-    if n > 4_000_000 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "signaling frame too large",
-        ));
-    }
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf).await?;
-    Ok(buf)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,8 +731,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn bwe_climbs_above_its_start_on_loopback() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (host_link, viewer_link) = SignalLink::pair();
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
         let (fk_tx, _fk_rx) = mpsc::unbounded_channel::<()>();
         let (input_tx, _input_rx) = mpsc::unbounded_channel::<InputEvent>();
@@ -645,7 +739,7 @@ mod tests {
         let (estimate_tx, estimate_rx) = tokio::sync::watch::channel(0u32);
         let ceiling = 13_333_334u32;
         let host = tokio::spawn(run_host(
-            listener,
+            host_link,
             ip,
             (640, 360),
             HostHandles {
@@ -664,7 +758,7 @@ mod tests {
         let (ntx, _nrx) = mpsc::unbounded_channel::<NetStats>();
         let (_cotx, corx) = mpsc::unbounded_channel::<ControlMessage>();
         let viewer = tokio::spawn(run_viewer(
-            SocketAddr::new(ip, port),
+            viewer_link,
             ip,
             ViewerHandles {
                 video_tx: vtx,
@@ -710,13 +804,19 @@ mod tests {
         );
     }
 
-    /// Host and viewer connect over loopback UDP and a real WebRTC/DTLS session;
-    /// the viewer receives both the `ScreenInfo` control message and H.264 video.
+    /// Host and viewer connect over loopback UDP and a real WebRTC/DTLS session,
+    /// signaling over a real LAN TCP link with trickled candidates; the viewer
+    /// receives both the `ScreenInfo` control message and H.264 video.
     #[tokio::test]
     async fn host_and_viewer_connect_and_stream() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (host_link, viewer_link) = tokio::join!(
+            crate::signal::lan::accept(&listener),
+            crate::signal::lan::connect(SocketAddr::new(ip, port))
+        );
+        let (host_link, viewer_link) = (host_link.unwrap(), viewer_link.unwrap());
 
         // Host side.
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
@@ -735,7 +835,7 @@ mod tests {
         let (estimate_tx, mut estimate_rx) = tokio::sync::watch::channel(0u32);
         let (host_ctrl_in_tx, mut host_ctrl_in_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let host = tokio::spawn(run_host(
-            listener,
+            host_link,
             ip,
             (320, 240),
             HostHandles {
@@ -758,7 +858,7 @@ mod tests {
         // Queued before the channel opens: must still reach the host.
         viewer_ctrl_tx.send(ControlMessage::ProbeMotion { on: true }).unwrap();
         let viewer = tokio::spawn(run_viewer(
-            SocketAddr::new(ip, port),
+            viewer_link,
             ip,
             ViewerHandles {
                 video_tx: recv_video_tx,

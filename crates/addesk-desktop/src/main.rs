@@ -113,8 +113,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// The fixed TCP port the host listens on for signaling in phase 1.
-const SIGNALING_PORT: u16 = 9000;
+/// The fixed TCP port the host listens on for LAN signaling.
+const SIGNALING_PORT: u16 = addesk_core::signal::lan::DEFAULT_PORT;
+
+/// A viewer session with LAN signaling: connects to the host's IP, then runs.
+#[cfg(windows)]
+async fn run_viewer_lan(
+    host: std::net::SocketAddr,
+    local_ip: std::net::IpAddr,
+    handles: addesk_core::transport::ViewerHandles,
+) -> Result<(), addesk_core::transport::TransportError> {
+    let link = addesk_core::signal::lan::connect(host).await?;
+    addesk_core::transport::run_viewer(link, local_ip, handles).await
+}
 
 /// Best-effort discovery of this machine's primary LAN IPv4 address. Opens a UDP
 /// socket "towards" a public address (no packet is sent) and reads back the
@@ -417,8 +428,9 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT))
                 .await
                 .map_err(|e| e.to_string())?;
+            let link = addesk_core::signal::lan::accept(&listener).await.map_err(|e| e.to_string())?;
             run_host(
-                listener,
+                link,
                 ip,
                 (width, height),
                 HostHandles {
@@ -824,7 +836,7 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 /// decode thread turns received frames into images for the UI.
 #[cfg(windows)]
 fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
-    use addesk_core::transport::{run_viewer, ViewerHandles};
+    use addesk_core::transport::ViewerHandles;
     use tokio::sync::mpsc;
 
     use addesk_core::proto::{InputEvent, MouseButton};
@@ -900,7 +912,7 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                 }
             };
             let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-            if let Err(e) = rt.block_on(run_viewer(
+            if let Err(e) = rt.block_on(run_viewer_lan(
                 addr,
                 local_ip,
                 ViewerHandles {
@@ -1022,7 +1034,7 @@ fn run_view_snapshot(
     path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_codec::{H264Decoder, VideoDecoder};
-    use addesk_core::transport::{run_viewer, ViewerHandles};
+    use addesk_core::transport::ViewerHandles;
     use std::time::Duration;
     use tokio::sync::mpsc;
 
@@ -1077,7 +1089,7 @@ fn run_view_snapshot(
             }
         };
         let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-        let _ = rt.block_on(run_viewer(
+        let _ = rt.block_on(run_viewer_lan(
             addr,
             local_ip,
             ViewerHandles {
@@ -1224,7 +1236,7 @@ fn run_probe_target(
 fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::proto::{ControlMessage, InputEvent, MouseButton};
-    use addesk_core::transport::{run_viewer, NetStats, ViewerHandles};
+    use addesk_core::transport::{NetStats, ViewerHandles};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1278,7 +1290,7 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
             Err(e) => return eprintln!("probe: runtime: {e}"),
         };
         let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-        if let Err(e) = rt.block_on(run_viewer(
+        if let Err(e) = rt.block_on(run_viewer_lan(
             addr,
             local_ip,
             ViewerHandles {
