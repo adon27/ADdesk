@@ -1,5 +1,6 @@
 //! Session logic: connection state, transport and authentication.
 
+pub mod auth;
 pub mod identity;
 pub mod signal;
 pub mod transport;

@@ -99,6 +99,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
             control_in_tx: mpsc::unbounded_channel().0,
             estimate_tx,
             max_bitrate_bps: 4_000_000,
+            auth: addesk_core::auth::HostAuth::new("k7m2p9xq"),
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -108,7 +109,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
     let viewer_task = tokio::spawn(run_viewer(
         viewer_link,
         ip,
-        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1 },
+        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into() },
     ));
     tokio::spawn(async move {
         let mut enc = H264Encoder::new(2_000_000, 30.0).unwrap();

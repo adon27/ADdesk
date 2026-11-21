@@ -116,6 +116,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// The fixed TCP port the host listens on for LAN signaling.
 const SIGNALING_PORT: u16 = addesk_core::signal::lan::DEFAULT_PORT;
 
+/// "k7m2p9xq" as "k7m2 p9xq", easier to read out.
+fn group_password(p: &str) -> String {
+    let (a, b) = p.split_at(p.len() / 2);
+    format!("{a} {b}")
+}
+
+/// The host's connection password, for a viewer: `ADDESK_PASSWORD` if set,
+/// otherwise asked for on the console.
+fn viewer_password() -> std::io::Result<String> {
+    if let Ok(p) = std::env::var("ADDESK_PASSWORD") {
+        if !p.trim().is_empty() {
+            return Ok(p);
+        }
+    }
+    use std::io::Write;
+    print!("Connection password (shown on the host): ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
 /// A viewer session with LAN signaling: connects to the host's IP, then runs.
 #[cfg(windows)]
 async fn run_viewer_lan(
@@ -374,7 +396,36 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = addesk_capture::primary_screen_size()?;
     let capture = ResilientCapture::new(HostSource::from_env());
 
+    // A new connection password each start (phase 2 task 1.2), unless
+    // ADDESK_PASSWORD fixes one (for scripted two-PC runs).
+    let password = match std::env::var("ADDESK_PASSWORD") {
+        Ok(p) if !p.trim().is_empty() => addesk_core::auth::normalize_password(&p),
+        _ => addesk_core::identity::connection_password()?,
+    };
+    let (auth_tx, mut auth_rx) = mpsc::unbounded_channel();
+    let auth = addesk_core::auth::HostAuth {
+        events: Some(auth_tx),
+        ..addesk_core::auth::HostAuth::new(password.clone())
+    };
+    std::thread::Builder::new().name("auth-log".to_string()).spawn(move || {
+        use addesk_core::auth::AuthEvent;
+        while let Some(event) = auth_rx.blocking_recv() {
+            match event {
+                AuthEvent::Accepted => println!("ADdesk host: viewer gave the right password"),
+                AuthEvent::Failed { failures, retry_after } => println!(
+                    "ADdesk host: WRONG PASSWORD from a viewer ({failures} in a row); next attempt allowed in {} s",
+                    retry_after.as_secs()
+                ),
+                AuthEvent::Refused { retry_after } => println!(
+                    "ADdesk host: refused a password attempt (too many wrong); allowed again in {} s",
+                    retry_after.as_secs()
+                ),
+            }
+        }
+    })?;
+
     println!("ADdesk host: sharing a {width}x{height} screen");
+    println!("ADdesk host: connection password:  {}", group_password(&password));
     if probe {
         println!("ADdesk host: latency probe square shown; on the other PC run:  addesk-desktop latency-probe {ip}");
     } else {
@@ -441,6 +492,7 @@ fn run_host_app(probe: bool) -> Result<(), Box<dyn std::error::Error>> {
                     control_in_tx: ctrl_in_tx,
                     estimate_tx,
                     max_bitrate_bps: bitrate::PROBE_CEILING,
+                    auth,
                 },
             )
             .await
@@ -836,6 +888,7 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 /// decode thread turns received frames into images for the UI.
 #[cfg(windows)]
 fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+    let password = viewer_password()?;
     use addesk_core::transport::ViewerHandles;
     use tokio::sync::mpsc;
 
@@ -921,6 +974,7 @@ fn run_view_app(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Err
                     input_rx,
                     net_tx,
                     control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
+                    password: password.clone(),
                 },
             )) {
                 let msg = format!("connection ended: {e}");
@@ -1033,6 +1087,7 @@ fn run_view_snapshot(
     host_ip: std::net::IpAddr,
     path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let password = viewer_password()?;
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::transport::ViewerHandles;
     use std::time::Duration;
@@ -1089,7 +1144,7 @@ fn run_view_snapshot(
             }
         };
         let addr = std::net::SocketAddr::new(host_ip, SIGNALING_PORT);
-        let _ = rt.block_on(run_viewer_lan(
+        if let Err(e) = rt.block_on(run_viewer_lan(
             addr,
             local_ip,
             ViewerHandles {
@@ -1098,8 +1153,11 @@ fn run_view_snapshot(
                 input_rx,
                 net_tx,
                 control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
+                password: password.clone(),
             },
-        ));
+        )) {
+            eprintln!("view-snapshot: {e}");
+        }
     });
 
     match done_rx.recv_timeout(Duration::from_secs(15)) {
@@ -1234,6 +1292,7 @@ fn run_probe_target(
 /// Note: it moves the host PC's pointer onto the square and clicks it.
 #[cfg(windows)]
 fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error::Error>> {
+    let password = viewer_password()?;
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::proto::{ControlMessage, InputEvent, MouseButton};
     use addesk_core::transport::{NetStats, ViewerHandles};
@@ -1299,6 +1358,7 @@ fn run_latency_probe(host_ip: std::net::IpAddr) -> Result<(), Box<dyn std::error
                 input_rx,
                 net_tx,
                 control_out_rx: to_host_rx,
+                password: password.clone(),
             },
         )) {
             eprintln!("probe: connection ended: {e}");

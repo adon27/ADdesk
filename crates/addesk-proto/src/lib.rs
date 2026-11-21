@@ -14,7 +14,9 @@ pub mod signal;
 /// Version of the session protocol. Both ends must agree on it.
 /// 2: input events travel as sequenced `InputPacket`s on two channels.
 /// 3: latency-probe messages; the viewer can send control messages too.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// 4: the connection-password check (`Pake*`, `AuthOk`, `AuthFailed`) before
+///    anything else flows.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +72,20 @@ pub enum ControlMessage {
     /// Latency probe, viewer -> host: start or stop the motion phase (the
     /// square grows and animates every frame).
     ProbeMotion { on: bool },
+    /// Password check, viewer -> host: the viewer's SPAKE2 message. The first
+    /// thing the viewer sends; see `addesk_core::auth`.
+    PakeStart { msg: Vec<u8> },
+    /// Password check, host -> viewer: the host's SPAKE2 message and its key
+    /// confirmation (bound to both DTLS fingerprints).
+    PakeReply { msg: Vec<u8>, confirm: [u8; 32] },
+    /// Password check, viewer -> host: the viewer's key confirmation.
+    PakeConfirm { confirm: [u8; 32] },
+    /// Host -> viewer: the password check passed; the session starts.
+    AuthOk,
+    /// Host -> viewer: refused, because the check failed or because there
+    /// have been too many failed attempts. The next attempt is allowed after
+    /// `retry_after_ms`. The host then ends the session.
+    AuthFailed { retry_after_ms: u32 },
 }
 
 /// Encoding and decoding of protocol messages for the data channels.
@@ -99,7 +115,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 3 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 4 });
     }
 
     #[test]
@@ -124,6 +140,11 @@ mod tests {
                 target_kbps: 10_800,
                 estimate_kbps: 12_000,
             },
+            ControlMessage::PakeStart { msg: vec![0x5a; 33] },
+            ControlMessage::PakeReply { msg: vec![0xa5; 33], confirm: [7; 32] },
+            ControlMessage::PakeConfirm { confirm: [9; 32] },
+            ControlMessage::AuthOk,
+            ControlMessage::AuthFailed { retry_after_ms: 300_000 },
         ];
         for msg in cases {
             let bytes = wire::encode(&msg).expect("encode");

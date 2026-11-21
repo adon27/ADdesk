@@ -26,6 +26,7 @@ use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use crate::auth::{AuthEvent, DtlsFingerprint, HostAuth, HostPake, PendingAttempt, SessionFingerprints, ViewerPake};
 use crate::signal::{PeerMessage, SignalLink};
 
 use str0m::change::{SdpAnswer, SdpOffer};
@@ -70,6 +71,10 @@ pub struct HostHandles {
     /// The highest video bitrate the host wants (bits per second). The
     /// estimator probes up to this, and no further.
     pub max_bitrate_bps: u32,
+    /// The connection password and the attempt limiter. Until the viewer has
+    /// proved it knows the password, nothing but the check flows: no video,
+    /// no screen size, no input.
+    pub auth: HostAuth,
 }
 
 /// Where the bandwidth estimate starts, before any feedback has arrived. Media
@@ -89,8 +94,10 @@ pub struct ViewerHandles {
     /// Network statistics from the WebRTC stack, about once a second.
     pub net_tx: mpsc::UnboundedSender<NetStats>,
     /// Control messages to send to the host (for example `ProbeMotion`). Sent
-    /// once the control channel is open; earlier ones wait.
+    /// once the password check has passed; earlier ones wait.
     pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    /// The host's connection password, as the user typed it.
+    pub password: String,
 }
 
 /// Network statistics the viewer reports for its overlay.
@@ -115,6 +122,14 @@ pub enum TransportError {
     SignalingClosed,
     /// No connection within [`CONNECT_TIMEOUT`].
     ConnectTimeout,
+    /// Viewer: the host did not accept the password (or someone is in the
+    /// middle of the connection).
+    WrongPassword,
+    /// Viewer: the host refused the attempt; try again after this long.
+    AuthRefused { retry_after: std::time::Duration },
+    /// Host: the viewer did not pass the password check (wrong, unfinished,
+    /// or attempts not allowed yet).
+    AuthFailed,
 }
 
 impl std::fmt::Display for TransportError {
@@ -128,8 +143,43 @@ impl std::fmt::Display for TransportError {
             TransportError::ConnectTimeout => {
                 write!(f, "no connection within {} s", CONNECT_TIMEOUT.as_secs())
             }
+            TransportError::WrongPassword => {
+                write!(f, "wrong password (or someone in the middle of the connection)")
+            }
+            TransportError::AuthRefused { retry_after } => write!(
+                f,
+                "the host refused: too many wrong passwords; try again in {} s",
+                retry_after.as_secs().max(1)
+            ),
+            TransportError::AuthFailed => write!(f, "the viewer did not pass the password check"),
         }
     }
+}
+
+fn millis(d: std::time::Duration) -> u32 {
+    d.as_millis().min(u32::MAX as u128) as u32
+}
+
+/// How long the password check may take once the connection is up.
+pub const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long to keep the connection after a final message (`AuthFailed`,
+/// `Bye`), so it is delivered before the session is dropped.
+const LINGER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Both DTLS fingerprints of this connection, by role. `None` until the
+/// remote one is known (it is once DTLS has connected).
+fn session_fingerprints(rtc: &mut Rtc, we_are_host: bool) -> Option<SessionFingerprints> {
+    fn conv(f: &str0m::crypto::Fingerprint) -> DtlsFingerprint {
+        DtlsFingerprint { hash_func: f.hash_func.clone(), bytes: f.bytes.clone() }
+    }
+    let api = rtc.direct_api();
+    let local = conv(api.local_dtls_fingerprint());
+    let remote = conv(api.remote_dtls_fingerprint()?);
+    Some(if we_are_host {
+        SessionFingerprints { host: local, viewer: remote }
+    } else {
+        SessionFingerprints { host: remote, viewer: local }
+    })
 }
 
 /// How long setting up a session may take, from the first signaling message
@@ -232,6 +282,12 @@ pub async fn run_host(
         .build(Instant::now());
     // No minimum (no padding just to keep a rate up while the screen is
     // still); probe up to the host's ceiling.
+    //
+    // Known (2026-11-21): since video waits for the password check, the first
+    // probes run with no media, and on a loaded laptop the loopback estimate
+    // settled about a third lower (mean 6.4 vs 8.5 Mbps with video at
+    // connect). Holding the desired rate down until the check passes made it
+    // worse (mean ~5), so it is not done. To be rechecked on an idle PC.
     rtc.bwe()
         .set_bitrate(Bitrate::ZERO, Bitrate::bps(handles.max_bitrate_bps as u64));
 
@@ -271,6 +327,13 @@ pub async fn run_host(
     let mut control_open = false;
     let mut buf = vec![0u8; 2000];
 
+    // The password check (`crate::auth`). Until `authed`, only the check runs.
+    let mut authed = false;
+    let mut connected_at: Option<Instant> = None;
+    let mut host_pake: Option<(HostPake, PendingAttempt)> = None;
+    // Set when the session is to end after LINGER (a final message is in flight).
+    let mut closing: Option<Instant> = None;
+
     loop {
         // Drain all pending output, then stop at the next timeout.
         let timeout = loop {
@@ -282,12 +345,8 @@ pub async fn run_host(
                 Output::Event(event) => match event {
                     Event::Connected => {
                         connected = true;
-                        tracing::info!("host: connected");
-                        // Frames queued before anyone was watching are stale (and
-                        // may predate the screen as it is now): drop them and ask
-                        // the capture side for a key frame of the current picture.
-                        while handles.video_rx.try_recv().is_ok() {}
-                        let _ = handles.force_keyframe_tx.send(());
+                        connected_at = Some(Instant::now());
+                        tracing::info!("host: connected; waiting for the password check");
                     }
                     Event::ChannelOpen(id, _) if id == control_cid => {
                         control_open = true;
@@ -298,26 +357,100 @@ pub async fn run_host(
                                 protocol_version: PROTOCOL_VERSION,
                             },
                         );
-                        send_control(
-                            &mut rtc,
-                            control_cid,
-                            &ControlMessage::ScreenInfo {
-                                width: screen_size.0,
-                                height: screen_size.1,
-                            },
-                        );
                     }
                     Event::ChannelData(d) if d.id == control_cid => {
-                        match wire::decode::<ControlMessage>(&d.data) {
-                            Ok(ControlMessage::RequestKeyFrame) => {
+                        let Ok(msg) = wire::decode::<ControlMessage>(&d.data) else {
+                            continue;
+                        };
+                        match msg {
+                            ControlMessage::Bye => {
+                                tracing::info!("host: viewer said bye");
+                                return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
+                            }
+                            _ if closing.is_some() => {}
+                            ControlMessage::PakeStart { msg } if !authed && host_pake.is_none() => {
+                                let now = Instant::now();
+                                let mut limiter = handles.auth.limiter.lock().unwrap();
+                                if let Err(wait) = limiter.check(now) {
+                                    drop(limiter);
+                                    tracing::info!("host: password attempt refused; next allowed in {wait:?}");
+                                    handles.auth.report(AuthEvent::Refused { retry_after: wait });
+                                    let refused = ControlMessage::AuthFailed { retry_after_ms: millis(wait) };
+                                    send_control(&mut rtc, control_cid, &refused);
+                                    closing = Some(now + LINGER);
+                                    continue;
+                                }
+                                // Counted now: the reply lets the viewer test one guess.
+                                let (failures, retry_after) = limiter.record_failure(now);
+                                drop(limiter);
+                                let attempt =
+                                    PendingAttempt { auth: handles.auth.clone(), failures, retry_after, resolved: false };
+                                let reply = session_fingerprints(&mut rtc, true)
+                                    .ok_or(crate::auth::AuthError::BadMessage)
+                                    .and_then(|fps| HostPake::respond(&handles.auth.password, &msg, &fps));
+                                match reply {
+                                    Ok((pake, msg_b, confirm)) => {
+                                        send_control(&mut rtc, control_cid, &ControlMessage::PakeReply { msg: msg_b, confirm });
+                                        host_pake = Some((pake, attempt));
+                                    }
+                                    Err(e) => {
+                                        tracing::info!("host: password check failed: {e}");
+                                        let failed = ControlMessage::AuthFailed { retry_after_ms: millis(retry_after) };
+                                        send_control(&mut rtc, control_cid, &failed);
+                                        closing = Some(now + LINGER);
+                                        drop(attempt); // reports the failure
+                                    }
+                                }
+                            }
+                            ControlMessage::PakeConfirm { confirm } if !authed => {
+                                let Some((pake, mut attempt)) = host_pake.take() else {
+                                    continue;
+                                };
+                                match pake.verify(&confirm) {
+                                    Ok(()) => {
+                                        attempt.resolved = true;
+                                        handles.auth.limiter.lock().unwrap().record_success();
+                                        handles.auth.report(AuthEvent::Accepted);
+                                        authed = true;
+                                        tracing::info!("host: password check passed; session starting");
+                                        send_control(&mut rtc, control_cid, &ControlMessage::AuthOk);
+                                        send_control(
+                                            &mut rtc,
+                                            control_cid,
+                                            &ControlMessage::ScreenInfo {
+                                                width: screen_size.0,
+                                                height: screen_size.1,
+                                            },
+                                        );
+                                        // Frames queued before anyone was watching are
+                                        // stale (and may predate the screen as it is
+                                        // now): drop them and ask the capture side for
+                                        // a key frame of the current picture.
+                                        while handles.video_rx.try_recv().is_ok() {}
+                                        let _ = handles.force_keyframe_tx.send(());
+                                    }
+                                    Err(e) => {
+                                        tracing::info!("host: password check failed: {e}");
+                                        let failed =
+                                            ControlMessage::AuthFailed { retry_after_ms: millis(attempt.retry_after) };
+                                        send_control(&mut rtc, control_cid, &failed);
+                                        closing = Some(Instant::now() + LINGER);
+                                        drop(attempt); // reports the failure
+                                    }
+                                }
+                            }
+                            // Nothing else is served before the check passes.
+                            _ if !authed => {}
+                            ControlMessage::RequestKeyFrame => {
                                 let _ = handles.force_keyframe_tx.send(());
                             }
-                            Ok(msg) => {
+                            msg => {
                                 let _ = handles.control_in_tx.send(msg);
                             }
-                            Err(_) => {}
                         }
                     }
+                    // Input from an unchecked viewer is dropped.
+                    Event::ChannelData(d) if !authed && (d.id == input_cid || d.id == moves_cid) => {}
                     Event::ChannelData(d) if d.id == input_cid || d.id == moves_cid => {
                         let lane = if d.id == moves_cid { Lane::Moves } else { Lane::Reliable };
                         if let Ok(packet) = wire::decode::<InputPacket>(&d.data) {
@@ -344,7 +477,7 @@ pub async fn run_host(
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                         tracing::info!("host: viewer disconnected");
-                        return Ok(());
+                        return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
                     }
                     _ => {}
                 },
@@ -354,12 +487,24 @@ pub async fn run_host(
         if !rtc.is_alive() {
             break;
         }
-        if !connected && Instant::now() >= deadline {
+        let now = Instant::now();
+        if !connected && now >= deadline {
             return Err(TransportError::ConnectTimeout);
         }
+        if closing.is_some_and(|t| now >= t) {
+            return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
+        }
+        let auth_deadline = connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT);
+        if auth_deadline.is_some_and(|t| now >= t) {
+            tracing::info!("host: no password check within {AUTH_TIMEOUT:?}");
+            return Err(TransportError::AuthFailed);
+        }
 
-        // While connecting, also wake at the deadline.
-        let wake = if connected { timeout } else { timeout.min(deadline) };
+        // Also wake for the connect and auth deadlines and the linger.
+        let mut wake = timeout;
+        for t in [(!connected).then_some(deadline), auth_deadline, closing].into_iter().flatten() {
+            wake = wake.min(t);
+        }
         let sleep = precise_sleep_until(wake);
         tokio::select! {
             _ = sleep => {
@@ -398,7 +543,7 @@ pub async fn run_host(
                 Some(other) => tracing::debug!("host: ignored signaling message {other:?}"),
             },
             r = udp.recv_from(&mut buf) => {
-                let (n, source) = r?;
+                let Some((n, source)) = udp_received(r)? else { continue };
                 let destination = udp.local_addr()?;
                 if let Ok(contents) = (&buf[..n]).try_into() {
                     rtc.handle_input(Input::Receive(
@@ -407,10 +552,10 @@ pub async fn run_host(
                     ))?;
                 }
             }
-            Some(msg) = handles.control_out_rx.recv(), if control_open => {
+            Some(msg) = handles.control_out_rx.recv(), if control_open && authed => {
                 send_control(&mut rtc, control_cid, &msg);
             }
-            maybe = handles.video_rx.recv(), if connected => {
+            maybe = handles.video_rx.recv(), if authed => {
                 match maybe {
                     Some(data) => write_video(&mut rtc, mid, start, data),
                     None => {
@@ -490,6 +635,14 @@ pub async fn run_viewer(
     let mut sequencer = Sequencer::new();
     let mut buf = vec![0u8; 2000];
 
+    // The password check (`crate::auth`): started when the control channel
+    // opens; nothing else is sent until the host says `AuthOk`.
+    let mut authed = false;
+    let mut connected_at: Option<Instant> = None;
+    let mut viewer_pake: Option<ViewerPake> = None;
+    // A final `Bye` is in flight; end with this result after LINGER.
+    let mut closing: Option<(Instant, TransportError)> = None;
+
     loop {
         let timeout = loop {
             match rtc.poll_output()? {
@@ -500,11 +653,17 @@ pub async fn run_viewer(
                 Output::Event(event) => match event {
                     Event::Connected => {
                         connected = true;
-                        tracing::info!("viewer: connected");
+                        connected_at = Some(Instant::now());
+                        tracing::info!("viewer: connected; checking the password");
                     }
                     Event::ChannelOpen(id, label) if label == INPUT_LABEL => input_cid = Some(id),
                     Event::ChannelOpen(id, label) if label == MOVES_LABEL => moves_cid = Some(id),
-                    Event::ChannelOpen(id, label) if label == CONTROL_LABEL => control_cid = Some(id),
+                    Event::ChannelOpen(id, label) if label == CONTROL_LABEL => {
+                        control_cid = Some(id);
+                        let (pake, msg) = ViewerPake::start(&handles.password);
+                        viewer_pake = Some(pake);
+                        send_control(&mut rtc, id, &ControlMessage::PakeStart { msg });
+                    }
                     Event::PeerStats(s) => {
                         // PeerStats.rtt comes from congestion feedback, which
                         // only the sender has; a viewer falls back to the ICE
@@ -520,6 +679,8 @@ pub async fn run_viewer(
                         });
                     }
                     Event::MediaAdded(m) => video_mid = Some(m.mid),
+                    // The host sends no video before the check; ignore any anyway.
+                    Event::MediaData(_) if !authed => {}
                     Event::MediaData(d) => {
                         // A gap means the last frame was incomplete: ask for a
                         // fresh key frame so the decoder can resync.
@@ -531,8 +692,57 @@ pub async fn run_viewer(
                         let _ = handles.video_tx.send(d.data.to_vec());
                     }
                     Event::ChannelData(d) => {
-                        if let Ok(msg) = wire::decode::<ControlMessage>(&d.data) {
-                            let _ = handles.control_tx.send(msg);
+                        let Ok(msg) = wire::decode::<ControlMessage>(&d.data) else {
+                            continue;
+                        };
+                        match msg {
+                            _ if closing.is_some() => {}
+                            ControlMessage::PakeReply { msg, confirm } if !authed => {
+                                let Some(pake) = viewer_pake.take() else {
+                                    continue;
+                                };
+                                let result = session_fingerprints(&mut rtc, false)
+                                    .ok_or(crate::auth::AuthError::BadMessage)
+                                    .and_then(|fps| pake.finish(&msg, &confirm, &fps));
+                                match result {
+                                    Ok(confirm) => {
+                                        if let Some(cid) = control_cid {
+                                            send_control(&mut rtc, cid, &ControlMessage::PakeConfirm { confirm });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        // Say goodbye so the host ends the session
+                                        // now, not when its timeout runs out.
+                                        tracing::info!("viewer: password check failed: {e}");
+                                        if let Some(cid) = control_cid {
+                                            send_control(&mut rtc, cid, &ControlMessage::Bye);
+                                        }
+                                        let err = match e {
+                                            crate::auth::AuthError::Mismatch => TransportError::WrongPassword,
+                                            crate::auth::AuthError::BadMessage => TransportError::AuthFailed,
+                                        };
+                                        closing = Some((Instant::now() + LINGER, err));
+                                    }
+                                }
+                            }
+                            ControlMessage::AuthOk if !authed => {
+                                authed = true;
+                                tracing::info!("viewer: password accepted");
+                            }
+                            ControlMessage::AuthFailed { retry_after_ms } => {
+                                let retry_after = std::time::Duration::from_millis(retry_after_ms as u64);
+                                return Err(if viewer_pake.is_some() {
+                                    // Refused before the check even ran.
+                                    TransportError::AuthRefused { retry_after }
+                                } else {
+                                    TransportError::WrongPassword
+                                });
+                            }
+                            // Nothing from the host reaches the app before the check.
+                            _ if !authed => {}
+                            msg => {
+                                let _ = handles.control_tx.send(msg);
+                            }
                         }
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -548,10 +758,26 @@ pub async fn run_viewer(
             break;
         }
 
-        if !connected && Instant::now() >= deadline {
+        let now = Instant::now();
+        if !connected && now >= deadline {
             return Err(TransportError::ConnectTimeout);
         }
-        let wake = if connected { timeout } else { timeout.min(deadline) };
+        if let Some((t, _)) = &closing {
+            if now >= *t {
+                return Err(closing.take().unwrap().1);
+            }
+        }
+        let auth_deadline = connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT);
+        if closing.is_none() && auth_deadline.is_some_and(|t| now >= t) {
+            return Err(TransportError::AuthFailed);
+        }
+        let mut wake = timeout;
+        for t in [(!connected).then_some(deadline), auth_deadline, closing.as_ref().map(|c| c.0)]
+            .into_iter()
+            .flatten()
+        {
+            wake = wake.min(t);
+        }
         let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(wake));
         tokio::select! {
             _ = sleep => {
@@ -574,7 +800,7 @@ pub async fn run_viewer(
                 Some(other) => tracing::debug!("viewer: ignored signaling message {other:?}"),
             },
             r = udp.recv_from(&mut buf) => {
-                let (n, source) = r?;
+                let Some((n, source)) = udp_received(r)? else { continue };
                 let destination = udp.local_addr()?;
                 if let Ok(contents) = (&buf[..n]).try_into() {
                     rtc.handle_input(Input::Receive(
@@ -585,10 +811,10 @@ pub async fn run_viewer(
             }
             // A closed input source (None) just disables this branch: a viewer
             // that stops sending input keeps watching.
-            Some(msg) = handles.control_out_rx.recv(), if control_cid.is_some() => {
+            Some(msg) = handles.control_out_rx.recv(), if control_cid.is_some() && authed => {
                 send_control(&mut rtc, control_cid.unwrap(), &msg);
             }
-            Some(event) = handles.input_rx.recv(), if input_cid.is_some() => {
+            Some(event) = handles.input_rx.recv(), if input_cid.is_some() && authed => {
                 let reliable = input_cid.unwrap();
                 for (lane, packet) in sequencer.route(event) {
                     let cid = match lane {
@@ -646,6 +872,26 @@ async fn precise_sleep_until(deadline: Instant) {
 /// such a burst, which turns into loss, key-frame requests and multi-second
 /// stalls. 8 MB holds the largest frames.
 const UDP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// The result of a UDP receive, with the errors that are not about this
+/// socket turned into "nothing received" (`None`).
+///
+/// On Windows, when a packet we sent earlier hits a closed port, the ICMP
+/// "port unreachable" that comes back is reported as `ConnectionReset`
+/// (WSAECONNRESET) on the *next receive*, although UDP has no connection.
+/// That happens whenever the other side has just closed its socket (a viewer
+/// leaving after a failed password, or a peer restarting) and must not end
+/// the session: ICE decides when the peer is really gone.
+fn udp_received(r: std::io::Result<(usize, SocketAddr)>) -> std::io::Result<Option<(usize, SocketAddr)>> {
+    match r {
+        Ok(x) => Ok(Some(x)),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+            tracing::debug!("udp: ignored {e} (an earlier packet hit a closed port)");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Binds a non-blocking UDP socket with large send and receive buffers.
 fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -705,6 +951,151 @@ mod tests {
     use addesk_codec::{H264Encoder, VideoEncoder};
     use std::time::Duration;
 
+    const TEST_PASSWORD: &str = "k7m2p9xq";
+
+    /// What a session with given passwords did, seen from both ends.
+    struct Outcome {
+        host: Result<(), TransportError>,
+        viewer: Result<(), TransportError>,
+        host_inputs: usize,
+        viewer_videos: usize,
+        viewer_controls: Vec<ControlMessage>,
+        events: Vec<AuthEvent>,
+        keyframe_pulses: usize,
+    }
+
+    /// Runs a host and a viewer over an in-memory signaling link until both
+    /// end (or `limit` passes), with the viewer typing `viewer_password` and
+    /// sending input the whole time.
+    async fn session(auth: HostAuth, viewer_password: &str, limit: Duration) -> Outcome {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (host_link, viewer_link) = SignalLink::pair();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let auth = HostAuth { events: Some(events_tx), ..auth };
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (fk_tx, mut fk_rx) = mpsc::unbounded_channel::<()>();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (320, 240),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: fk_tx,
+                input_tx,
+                control_out_rx: mpsc::unbounded_channel().1,
+                control_in_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                max_bitrate_bps: 4_000_000,
+                auth,
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctx, mut crx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (itx, irx) = mpsc::unbounded_channel::<InputEvent>();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: ctx,
+                input_rx: irx,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: viewer_password.into(),
+            },
+        ));
+        let feeder = tokio::spawn(async move {
+            let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+            let f = solid_frame(320, 240);
+            for i in 0..1000u32 {
+                let _ = itx.send(InputEvent::Key { hid_usage: 0x04, pressed: i % 2 == 0 });
+                if video_tx.send(enc.encode(&f, i == 0).unwrap().data).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let both = async { (host.await.unwrap(), viewer.await.unwrap()) };
+        let (host, viewer) = tokio::time::timeout(limit, both).await.expect("session did not end in time");
+        feeder.abort();
+        let mut out = Outcome {
+            host,
+            viewer,
+            host_inputs: 0,
+            viewer_videos: 0,
+            viewer_controls: Vec::new(),
+            events: Vec::new(),
+            keyframe_pulses: 0,
+        };
+        while input_rx.try_recv().is_ok() {
+            out.host_inputs += 1;
+        }
+        while vrx.try_recv().is_ok() {
+            out.viewer_videos += 1;
+        }
+        while let Ok(m) = crx.try_recv() {
+            out.viewer_controls.push(m);
+        }
+        while let Ok(e) = events_rx.try_recv() {
+            out.events.push(e);
+        }
+        while fk_rx.try_recv().is_ok() {
+            out.keyframe_pulses += 1;
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_password_is_refused_and_nothing_crosses() {
+        let auth = HostAuth::new(TEST_PASSWORD);
+        let limiter = auth.limiter.clone();
+        let o = session(auth, "k7m2p9xr", Duration::from_secs(15)).await;
+        assert!(matches!(o.viewer, Err(TransportError::WrongPassword)), "viewer: {:?}", o.viewer);
+        assert!(matches!(o.host, Err(TransportError::AuthFailed)), "host: {:?}", o.host);
+        assert_eq!(o.host_inputs, 0, "input from an unchecked viewer reached the host");
+        assert_eq!(o.viewer_videos, 0, "video reached an unchecked viewer");
+        assert!(o.viewer_controls.is_empty(), "control messages reached the app: {:?}", o.viewer_controls);
+        assert_eq!(o.keyframe_pulses, 0, "the capture side was woken for an unchecked viewer");
+        assert_eq!(o.events, vec![AuthEvent::Failed { failures: 1, retry_after: Duration::from_secs(1) }]);
+        assert_eq!(limiter.lock().unwrap().failures(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_out_host_refuses_without_checking() {
+        let auth = HostAuth::new(TEST_PASSWORD);
+        {
+            let mut l = auth.limiter.lock().unwrap();
+            for _ in 0..crate::auth::LOCK_AFTER {
+                l.record_failure(Instant::now());
+            }
+        }
+        // Even the right password is refused while locked out.
+        let o = session(auth, TEST_PASSWORD, Duration::from_secs(15)).await;
+        match o.viewer {
+            Err(TransportError::AuthRefused { retry_after }) => {
+                assert!(retry_after > Duration::from_secs(250), "retry after {retry_after:?}");
+            }
+            other => panic!("viewer: {other:?}"),
+        }
+        assert!(matches!(o.host, Err(TransportError::AuthFailed)), "host: {:?}", o.host);
+        assert!(matches!(o.events.as_slice(), [AuthEvent::Refused { .. }]), "events: {:?}", o.events);
+        assert_eq!((o.host_inputs, o.viewer_videos), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_right_password_starts_the_session_and_clears_failures() {
+        let auth = HostAuth::new(TEST_PASSWORD);
+        auth.limiter.lock().unwrap().record_failure(Instant::now() - Duration::from_secs(10));
+        let limiter = auth.limiter.clone();
+        // The session runs until the limit; it is aborted then, so measure
+        // what crossed by a deadline instead of waiting for it to end.
+        let o = tokio::time::timeout(Duration::from_secs(4), session(auth, "K7M2 P9XQ", Duration::from_secs(60))).await;
+        assert!(o.is_err(), "a good session ended by itself");
+        assert_eq!(limiter.lock().unwrap().failures(), 0, "a success did not clear the earlier failure");
+    }
+
     fn solid_frame(w: u32, h: u32) -> Frame {
         // A simple two-tone frame so the encoder produces real, varying content.
         let mut data = vec![0u8; (w * h * 4) as usize];
@@ -750,6 +1141,7 @@ mod tests {
                 control_in_tx: mpsc::unbounded_channel().0,
                 estimate_tx,
                 max_bitrate_bps: ceiling,
+                auth: HostAuth::new(TEST_PASSWORD),
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -766,6 +1158,7 @@ mod tests {
                 input_rx: irx,
                 net_tx: ntx,
                 control_out_rx: corx,
+                password: TEST_PASSWORD.into(),
             },
         ));
         tokio::spawn(async move { while vrx.recv().await.is_some() {} });
@@ -846,6 +1239,7 @@ mod tests {
                 control_in_tx: host_ctrl_in_tx,
                 estimate_tx,
                 max_bitrate_bps: 12_000_000,
+                auth: HostAuth::new(TEST_PASSWORD),
             },
         ));
 
@@ -866,6 +1260,7 @@ mod tests {
                 input_rx: send_input_rx,
                 net_tx,
                 control_out_rx: viewer_ctrl_rx,
+                password: TEST_PASSWORD.into(),
             },
         ));
 
