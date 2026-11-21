@@ -141,3 +141,124 @@ async fn host_and_viewer_meet_by_id_and_stream() {
     viewer_task.abort();
     host_task.abort();
 }
+
+/// This PC's LAN address (what the OS routes from), so sockets can reach the
+/// internet's TURN servers.
+fn routed_ip() -> IpAddr {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    s.connect("8.8.8.8:53").unwrap();
+    s.local_addr().unwrap().ip()
+}
+
+/// Both ends offer only relayed candidates, so the whole session must go
+/// through the TURN servers the Worker hands out (Cloudflare Realtime TURN
+/// when deployed with a TURN key). The independent check of our TURN client
+/// against a server it was not built with.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a Worker with a TURN key: ADDESK_TEST_SERVER=<deployed URL>"]
+async fn a_relay_only_session_through_the_workers_turn() {
+    let ip = routed_ip();
+    let (host_identity, host_id) = new_device().await;
+    let (viewer_identity, viewer_id) = new_device().await;
+    let mut host = HostSignaling::connect(&server(), host_identity, host_id.clone()).await.unwrap();
+    let mut viewer_link = worker::connect_viewer(&server(), &viewer_identity, &viewer_id, &host_id).await.unwrap();
+    let mut host_link = tokio::time::timeout(Duration::from_secs(10), host.next_session())
+        .await
+        .expect("the host never heard of the viewer")
+        .expect("host signaling ended");
+    let turn_urls: Vec<&String> = viewer_link
+        .ice_servers
+        .iter()
+        .filter(|s| s.username.is_some())
+        .flat_map(|s| s.urls.iter())
+        .filter(|u| u.starts_with("turn:") && u.ends_with("transport=udp"))
+        .collect();
+    assert!(!turn_urls.is_empty(), "the Worker gave no UDP TURN server (is the TURN key set?)");
+    println!("TURN servers offered: {turn_urls:?}");
+    viewer_link.policy = addesk_core::nat::CandidatePolicy::RelayOnly;
+    host_link.policy = addesk_core::nat::CandidatePolicy::RelayOnly;
+
+    let started = std::time::Instant::now();
+    let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let (estimate_tx, _estimate_rx) = tokio::sync::watch::channel(0u32);
+    let host_task = tokio::spawn(run_host(
+        host_link,
+        ip,
+        (320, 240),
+        HostHandles {
+            video_rx,
+            force_keyframe_tx: mpsc::unbounded_channel().0,
+            input_tx,
+            control_out_rx: mpsc::unbounded_channel().1,
+            control_in_tx: mpsc::unbounded_channel().0,
+            estimate_tx,
+            max_bitrate_bps: 2_000_000,
+            auth: addesk_core::auth::HostAuth::new("k7m2p9xq"),
+        },
+    ));
+    let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (ctx, mut crx) = mpsc::unbounded_channel::<ControlMessage>();
+    let (itx, irx) = mpsc::unbounded_channel::<InputEvent>();
+    let (ntx, mut nrx) = mpsc::unbounded_channel::<NetStats>();
+    let viewer_task = tokio::spawn(run_viewer(
+        viewer_link,
+        ip,
+        ViewerHandles {
+            video_tx: vtx,
+            control_tx: ctx,
+            input_rx: irx,
+            net_tx: ntx,
+            control_out_rx: mpsc::unbounded_channel().1,
+            password: "k7m2p9xq".into(),
+            network_change_rx: mpsc::unbounded_channel().1,
+        },
+    ));
+    tokio::spawn(async move {
+        let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+        let f = frame(320, 240);
+        for i in 0..3000u32 {
+            let _ = itx.send(InputEvent::Key { hid_usage: 0x04, pressed: i % 2 == 0 });
+            if video_tx.send(enc.encode(&f, i % 30 == 0).unwrap().data).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let screen = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match crx.recv().await {
+                Some(ControlMessage::ScreenInfo { width, height }) => return Some((width, height)),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("no ScreenInfo: the session did not come up through TURN");
+    assert_eq!(screen, Some((320, 240)));
+    let video = tokio::time::timeout(Duration::from_secs(15), vrx.recv()).await.expect("no video through TURN");
+    assert!(video.is_some_and(|v| !v.is_empty()));
+    println!("first video through TURN {:?} after the session started", started.elapsed());
+    let input = tokio::time::timeout(Duration::from_secs(10), input_rx.recv()).await.expect("no input through TURN");
+    assert!(input.is_some());
+    // The round trip goes out to the TURN server and back (twice, as both
+    // ends are relayed), so it is far above loopback's.
+    let rtt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match nrx.recv().await {
+                Some(NetStats { rtt_ms: Some(r), .. }) => return Some(r),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    println!("round trip through TURN: {rtt:?} ms");
+
+    viewer_task.abort();
+    host_task.abort();
+}
