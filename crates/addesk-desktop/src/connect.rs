@@ -67,11 +67,15 @@ pub fn policy() -> CandidatePolicy {
 
 /// This device's identity (made on first use).
 pub fn identity() -> Result<Arc<DeviceIdentity>, String> {
-    let dir = match std::env::var_os("ADDESK_IDENTITY_DIR") {
-        Some(d) => std::path::PathBuf::from(d),
-        None => DeviceIdentity::default_dir().map_err(|e| e.to_string())?,
-    };
-    DeviceIdentity::load_or_create(&dir).map(Arc::new).map_err(|e| e.to_string())
+    DeviceIdentity::load_or_create(&identity_dir()?).map(Arc::new).map_err(|e| e.to_string())
+}
+
+/// The folder of this device's key (and its remembered peers).
+pub fn identity_dir() -> Result<std::path::PathBuf, String> {
+    match std::env::var_os("ADDESK_IDENTITY_DIR") {
+        Some(d) => Ok(std::path::PathBuf::from(d)),
+        None => DeviceIdentity::default_dir().map_err(|e| e.to_string()),
+    }
 }
 
 /// Registers this device with the Worker (the same ID every time).
@@ -122,9 +126,70 @@ pub fn peer_check(me: &'static str, them: &'static str) -> addesk_core::auth::Pe
         };
         println!("ADdesk {me}: {who} proved its identity.");
         println!("ADdesk {me}: safety number  {}", p.safety_number);
-        println!("ADdesk {me}: compare it with the other screen; if both show the same number, nobody is in the middle.");
+        let Some(id) = &p.device_id else {
+            // A LAN session: no ID to pin a key to.
+            println!("ADdesk {me}: compare it with the other screen; if both show the same number, nobody is in the middle.");
+            return Ok(());
+        };
+        // Remembered keys (trust on first use): a known ID must keep its key.
+        let mut known = addesk_core::known_peers::KnownPeers::load(&identity_dir()?)?;
+        use addesk_core::known_peers::PeerStatus;
+        match known.check(id.as_str(), &p.public_key)? {
+            PeerStatus::New => {
+                println!("ADdesk {me}: first session with this device; its key is now remembered.");
+                println!("ADdesk {me}: compare the safety number with the other screen, then run:  addesk-desktop peers verify {}", id.grouped());
+            }
+            PeerStatus::Known { verified: true } => println!("ADdesk {me}: known device, verified earlier."),
+            PeerStatus::Known { verified: false } => {
+                println!("ADdesk {me}: known device (same key as before; not yet verified with the safety number).")
+            }
+            PeerStatus::Changed { .. } => {
+                return Err(format!(
+                    "the key of device {} has CHANGED since you last connected. Someone may be impersonating it. \
+                     If the device was reinstalled, check the safety number with its owner, then run \
+                     `addesk-desktop peers forget {}` and connect again.",
+                    id.grouped(),
+                    id.grouped()
+                ));
+            }
+        }
         Ok(())
     })
+}
+
+/// `addesk-desktop peers [verify|forget <ID>]`: this device's remembered keys.
+pub fn peers_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut known = addesk_core::known_peers::KnownPeers::load(&identity_dir()?)?;
+    let id_arg = || -> Result<DeviceId, String> {
+        DeviceId::parse_typed(&args[1..].join(" ")).map_err(|_| "usage: addesk-desktop peers verify|forget <ID>".to_string())
+    };
+    match args.first().map(String::as_str) {
+        None => {
+            println!("{:<13} {:<10} {}", "ID", "VERIFIED", "KEY (first 16 hex)");
+            for (id, p) in known.list() {
+                let grouped = DeviceId::new(id).map(|d| d.grouped()).unwrap_or_else(|_| id.clone());
+                println!("{:<13} {:<10} {}", grouped, if p.verified { "yes" } else { "no" }, &p.public_key[..16]);
+            }
+        }
+        Some("verify") => {
+            let id = id_arg()?;
+            if known.verify(id.as_str())? {
+                println!("Device {} marked as verified.", id.grouped());
+            } else {
+                return Err(format!("never connected with device {}", id.grouped()).into());
+            }
+        }
+        Some("forget") => {
+            let id = id_arg()?;
+            if known.forget(id.as_str())? {
+                println!("Forgot device {}; its key will be remembered afresh next time.", id.grouped());
+            } else {
+                return Err(format!("device {} is not remembered", id.grouped()).into());
+            }
+        }
+        Some(_) => return Err("usage: addesk-desktop peers [verify|forget <ID>]".into()),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

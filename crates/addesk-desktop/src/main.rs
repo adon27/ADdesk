@@ -70,6 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "inject-selftest" => run_inject_selftest(),
         // The ADdesk account (phase 3): signup, login, status, devices, ...
         "account" => account_cli::run(std::env::args().skip(2).collect()),
+        // Remembered device keys (phase 4): list, verify <ID>, forget <ID>.
+        "peers" => connect::peers_command(&std::env::args().skip(2).collect::<Vec<_>>()),
         "latency-probe" => {
             // Measures click-to-picture latency and frame rate against a host
             // running `probe-host` (on this PC or another; see run_latency_probe).
@@ -90,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => {
             eprintln!(
-                "unknown mode `{other}`. try: host | host-lan | account <command> | view <ID or ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ID or ip> [path] | inject-selftest | info"
+                "unknown mode `{other}`. try: host | host-lan | account <command> | peers | view <ID or ip> | probe-host | latency-probe [ip] | loopback | snapshot [path] | view-snapshot <ID or ip> [path] | inject-selftest | info"
             );
             std::process::exit(2);
         }

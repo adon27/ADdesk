@@ -3,6 +3,7 @@
 pub mod account;
 pub mod auth;
 pub mod identity;
+pub mod known_peers;
 pub mod nat;
 pub mod signal;
 pub mod transport;
