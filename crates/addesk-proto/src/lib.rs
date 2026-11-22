@@ -17,7 +17,8 @@ pub mod signal;
 /// 3: latency-probe messages; the viewer can send control messages too.
 /// 4: the connection-password check (`Pake*`, `AuthOk`, `AuthFailed`) before
 ///    anything else flows.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// 5: each end proves its device identity (`Identity`) before the check.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,6 +88,11 @@ pub enum ControlMessage {
     /// have been too many failed attempts. The next attempt is allowed after
     /// `retry_after_ms`. The host then ends the session.
     AuthFailed { retry_after_ms: u32 },
+    /// Both ends, first thing on the control channel: this device's public
+    /// key and its Ed25519 signature over both DTLS fingerprints (see
+    /// `addesk_core::auth::identity_message`). `signature` is 64 bytes (a
+    /// Vec only because serde has no 64-byte arrays).
+    Identity { public_key: [u8; 32], signature: Vec<u8> },
 }
 
 /// Encoding and decoding of protocol messages for the data channels.
@@ -116,7 +122,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 4 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 5 });
     }
 
     #[test]
@@ -146,6 +152,7 @@ mod tests {
             ControlMessage::PakeConfirm { confirm: [9; 32] },
             ControlMessage::AuthOk,
             ControlMessage::AuthFailed { retry_after_ms: 300_000 },
+            ControlMessage::Identity { public_key: [3; 32], signature: vec![4; 64] },
         ];
         for msg in cases {
             let bytes = wire::encode(&msg).expect("encode");

@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use addesk_proto::signal::{
-    ClientMessage, DeviceId, ErrorCode, IceServer, PeerMessage, RegisterRequest, RegisterResponse, ServerMessage,
+    ClientMessage, DeviceId, ErrorCode, IceServer, PeerInfo, PeerMessage, RegisterRequest, RegisterResponse, ServerMessage,
     SignalRole, auth_message, from_json, to_json, SIGNAL_VERSION,
 };
 
@@ -205,8 +205,8 @@ pub async fn connect_viewer(
     target: &DeviceId,
 ) -> Result<SignalLink, SignalError> {
     let mut ws = authenticate(server, identity, own_id, SignalRole::Viewer, target).await?;
-    let ice_servers = match recv_in_time(&mut ws).await? {
-        ServerMessage::PeerJoined { ice_servers } => ice_servers,
+    let (ice_servers, peer) = match recv_in_time(&mut ws).await? {
+        ServerMessage::PeerJoined { ice_servers, peer } => (ice_servers, peer),
         other => return Err(unexpected(other)),
     };
     let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -219,7 +219,7 @@ pub async fn connect_viewer(
         }
         let _ = ws.close(None).await;
     });
-    Ok(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default() })
+    Ok(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default(), peer: Some(peer) })
 }
 
 /// One session's ends of its link, held by the pump.
@@ -234,7 +234,7 @@ type SessionEnds = (mpsc::UnboundedSender<PeerMessage>, mpsc::UnboundedReceiver<
 async fn pump(
     ws: &mut Ws,
     session: &mut Option<SessionEnds>,
-    mut on_joined: Option<&mut (dyn FnMut(Vec<IceServer>) -> Option<SessionEnds> + Send)>,
+    mut on_joined: Option<&mut (dyn FnMut(Vec<IceServer>, PeerInfo) -> Option<SessionEnds> + Send)>,
 ) -> Result<(), SignalError> {
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await; // the first tick is immediate
@@ -269,9 +269,9 @@ async fn pump(
                         let _ = in_tx.send(payload);
                     }
                 }
-                Some(ServerMessage::PeerJoined { ice_servers }) => {
+                Some(ServerMessage::PeerJoined { ice_servers, peer }) => {
                     if let Some(f) = on_joined.as_mut() {
-                        *session = f(ice_servers);
+                        *session = f(ice_servers, peer);
                     }
                 }
                 // Ends the session's rx; the transport decides what that means.
@@ -333,10 +333,10 @@ impl HostSignaling {
                 };
                 let mut session = None;
                 let tx = sessions_tx.clone();
-                let mut on_joined = move |ice_servers: Vec<IceServer>| {
+                let mut on_joined = move |ice_servers: Vec<IceServer>, peer: PeerInfo| {
                     let (in_tx, in_rx) = mpsc::unbounded_channel();
                     let (out_tx, out_rx) = mpsc::unbounded_channel();
-                    tx.send(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default() }).ok()?;
+                    tx.send(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default(), peer: Some(peer) }).ok()?;
                     Some((in_tx, out_rx))
                 };
                 let result = pump(&mut conn, &mut session, Some(&mut on_joined)).await;

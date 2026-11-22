@@ -26,7 +26,10 @@ use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use crate::auth::{AuthEvent, DtlsFingerprint, HostAuth, HostPake, PendingAttempt, SessionFingerprints, ViewerPake};
+use crate::auth::{
+    prove_identity, safety_number, verify_identity, AuthEvent, DtlsFingerprint, HostAuth, HostPake, PeerCheck, PendingAttempt,
+    SessionFingerprints, Side, VerifiedPeer, ViewerPake,
+};
 use crate::nat::{self, CandidatePolicy, Gatherer, Outgoing, Received};
 use crate::signal::{PeerMessage, SignalLink};
 
@@ -76,6 +79,11 @@ pub struct HostHandles {
     /// proved it knows the password, nothing but the check flows: no video,
     /// no screen size, no input.
     pub auth: HostAuth,
+    /// This device's key, which signs its identity proof in each session.
+    pub identity: std::sync::Arc<crate::identity::DeviceIdentity>,
+    /// The app's say on the viewer once its proof checks out (show the
+    /// safety number, compare with remembered keys).
+    pub peer_check: PeerCheck,
 }
 
 /// Where the bandwidth estimate starts, before any feedback has arrived. Media
@@ -105,6 +113,10 @@ pub struct ViewerHandles {
     /// data channels and the encryption carry on. A disconnect it notices
     /// itself triggers the same restart on the current IP.
     pub network_change_rx: mpsc::UnboundedReceiver<IpAddr>,
+    /// This device's key, which signs its identity proof in each session.
+    pub identity: std::sync::Arc<crate::identity::DeviceIdentity>,
+    /// The app's say on the host once its proof checks out.
+    pub peer_check: PeerCheck,
 }
 
 /// Network statistics the viewer reports for its overlay.
@@ -139,6 +151,8 @@ pub enum TransportError {
     AuthFailed,
     /// The connection dropped and did not come back within [`RECONNECT_GRACE`].
     ConnectionLost,
+    /// The other end's identity proof failed or was refused (phase 4).
+    Identity(String),
 }
 
 impl std::fmt::Display for TransportError {
@@ -161,6 +175,7 @@ impl std::fmt::Display for TransportError {
                 retry_after.as_secs().max(1)
             ),
             TransportError::AuthFailed => write!(f, "the viewer did not pass the password check"),
+            TransportError::Identity(why) => write!(f, "{why}"),
             TransportError::ConnectionLost => {
                 write!(f, "the connection dropped and did not come back within {} s", RECONNECT_GRACE.as_secs())
             }
@@ -216,6 +231,39 @@ fn begin_ice_restart(
         .map_err(|_| TransportError::SignalingClosed)?;
     tracing::info!("viewer: ICE restart from {addr}");
     Ok((udp, addr, gatherer, pending))
+}
+
+/// This device's identity proof for this session, or None before DTLS has
+/// connected (the fingerprints are not known yet).
+fn identity_proof(rtc: &mut Rtc, we_are_host: bool, me: &crate::identity::DeviceIdentity) -> Option<ControlMessage> {
+    let fps = session_fingerprints(rtc, we_are_host)?;
+    let side = if we_are_host { Side::Host } else { Side::Viewer };
+    let (public_key, signature) = prove_identity(me, side, &fps);
+    Some(ControlMessage::Identity { public_key, signature: signature.to_vec() })
+}
+
+/// Checks the other end's identity proof against this connection and the
+/// key the server announced, then asks the app (`PeerCheck`).
+fn check_peer_identity(
+    rtc: &mut Rtc,
+    we_are_host: bool,
+    public_key: [u8; 32],
+    signature: &[u8],
+    expected: Option<&crate::signal::PeerInfo>,
+    me: &crate::identity::DeviceIdentity,
+    check: &PeerCheck,
+) -> Result<VerifiedPeer, String> {
+    let signature: [u8; 64] = signature.try_into().map_err(|_| "malformed identity proof".to_string())?;
+    let fps = session_fingerprints(rtc, we_are_host).ok_or_else(|| "identity proof before the connection".to_string())?;
+    let signer = if we_are_host { Side::Viewer } else { Side::Host };
+    verify_identity(signer, &fps, &public_key, &signature, expected.map(|p| &p.public_key)).map_err(|e| e.to_string())?;
+    let peer = VerifiedPeer {
+        public_key,
+        device_id: expected.map(|p| p.device_id.clone()),
+        safety_number: safety_number(&me.public_key(), &public_key),
+    };
+    check(&peer)?;
+    Ok(peer)
 }
 
 fn millis(d: std::time::Duration) -> u32 {
@@ -482,6 +530,11 @@ pub async fn run_host_session(
     let mut host_pake: Option<(HostPake, PendingAttempt)> = None;
     // Set when the session is to end after LINGER (a final message is in flight).
     let mut closing: Option<Instant> = None;
+    // Identity proof (phase 4): the viewer must prove its device key before
+    // the password check; `identity_error` is why the session is closing.
+    let expected_peer = signal.peer.clone();
+    let mut peer_verified = false;
+    let mut identity_error: Option<String> = None;
     // When the connection dropped (the viewer may be switching networks),
     // and when anything last arrived (for SILENCE).
     let mut disconnected_since: Option<Instant> = None;
@@ -511,6 +564,9 @@ pub async fn run_host_session(
                                 protocol_version: PROTOCOL_VERSION,
                             },
                         );
+                        if let Some(proof) = identity_proof(&mut rtc, true, &handles.identity) {
+                            send_control(&mut rtc, control_cid, &proof);
+                        }
                     }
                     Event::ChannelData(d) if d.id == control_cid => {
                         let Ok(msg) = wire::decode::<ControlMessage>(&d.data) else {
@@ -522,6 +578,34 @@ pub async fn run_host_session(
                                 return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
                             }
                             _ if closing.is_some() => {}
+                            ControlMessage::Identity { public_key, signature } if !peer_verified => {
+                                let checked = check_peer_identity(
+                                    &mut rtc,
+                                    true,
+                                    public_key,
+                                    &signature,
+                                    expected_peer.as_ref(),
+                                    &handles.identity,
+                                    &handles.peer_check,
+                                );
+                                match checked {
+                                    Ok(p) => {
+                                        peer_verified = true;
+                                        tracing::info!("host: viewer identity verified; safety number {}", p.safety_number);
+                                    }
+                                    Err(why) => {
+                                        tracing::warn!("host: refusing the viewer: {why}");
+                                        send_control(&mut rtc, control_cid, &ControlMessage::Bye);
+                                        identity_error = Some(why);
+                                        closing = Some(Instant::now() + LINGER);
+                                    }
+                                }
+                            }
+                            ControlMessage::PakeStart { .. } if !peer_verified => {
+                                send_control(&mut rtc, control_cid, &ControlMessage::Bye);
+                                identity_error = Some("the viewer did not prove its identity".into());
+                                closing = Some(Instant::now() + LINGER);
+                            }
                             ControlMessage::PakeStart { msg } if !authed && host_pake.is_none() => {
                                 let now = Instant::now();
                                 let mut limiter = handles.auth.limiter.lock().unwrap();
@@ -666,6 +750,9 @@ pub async fn run_host_session(
             return Err(TransportError::ConnectTimeout);
         }
         if closing.is_some_and(|t| now >= t) {
+            if let Some(why) = identity_error.take() {
+                return Err(TransportError::Identity(why));
+            }
             return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
         }
         let auth_deadline = connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT);
@@ -875,6 +962,10 @@ pub async fn run_viewer(
     let mut viewer_pake: Option<ViewerPake> = None;
     // A final `Bye` is in flight; end with this result after LINGER.
     let mut closing: Option<(Instant, TransportError)> = None;
+    // Identity proof (phase 4): the host must prove its device key before
+    // its password-check reply is accepted.
+    let expected_peer = signal.peer.clone();
+    let mut peer_verified = false;
 
     // Surviving a network switch: the restart offer waiting for its answer
     // (with when it was sent), when the connection dropped, and a restart to
@@ -917,6 +1008,9 @@ pub async fn run_viewer(
                         control_cid = Some(id);
                         let (pake, msg) = ViewerPake::start(&handles.password);
                         viewer_pake = Some(pake);
+                        if let Some(proof) = identity_proof(&mut rtc, false, &handles.identity) {
+                            send_control(&mut rtc, id, &proof);
+                        }
                         send_control(&mut rtc, id, &ControlMessage::PakeStart { msg });
                     }
                     Event::PeerStats(s) => {
@@ -952,6 +1046,37 @@ pub async fn run_viewer(
                         };
                         match msg {
                             _ if closing.is_some() => {}
+                            ControlMessage::Identity { public_key, signature } if !peer_verified => {
+                                let checked = check_peer_identity(
+                                    &mut rtc,
+                                    false,
+                                    public_key,
+                                    &signature,
+                                    expected_peer.as_ref(),
+                                    &handles.identity,
+                                    &handles.peer_check,
+                                );
+                                match checked {
+                                    Ok(p) => {
+                                        peer_verified = true;
+                                        tracing::info!("viewer: host identity verified; safety number {}", p.safety_number);
+                                    }
+                                    Err(why) => {
+                                        tracing::warn!("viewer: refusing the host: {why}");
+                                        if let Some(cid) = control_cid {
+                                            send_control(&mut rtc, cid, &ControlMessage::Bye);
+                                        }
+                                        closing = Some((Instant::now() + LINGER, TransportError::Identity(why)));
+                                    }
+                                }
+                            }
+                            ControlMessage::PakeReply { .. } if !peer_verified => {
+                                if let Some(cid) = control_cid {
+                                    send_control(&mut rtc, cid, &ControlMessage::Bye);
+                                }
+                                let why = "the host did not prove its identity".to_string();
+                                closing = Some((Instant::now() + LINGER, TransportError::Identity(why)));
+                            }
                             ControlMessage::PakeReply { msg, confirm } if !authed => {
                                 let Some(pake) = viewer_pake.take() else {
                                     continue;
@@ -1309,6 +1434,7 @@ mod tests {
     use super::*;
     use addesk_capture::Frame;
     use addesk_codec::{H264Encoder, VideoEncoder};
+    use std::sync::Arc;
     use std::time::Duration;
 
     const TEST_PASSWORD: &str = "k7m2p9xq";
@@ -1363,6 +1489,8 @@ mod tests {
                 estimate_tx,
                 max_bitrate_bps: 4_000_000,
                 auth,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1379,6 +1507,8 @@ mod tests {
                 control_out_rx: mpsc::unbounded_channel().1,
                 password: viewer_password.into(),
                 network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -1505,6 +1635,8 @@ mod tests {
                 estimate_tx,
                 max_bitrate_bps: 2_000_000,
                 auth: HostAuth::new(TEST_PASSWORD),
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
         let (vtx, videos) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1522,6 +1654,8 @@ mod tests {
                 control_out_rx: mpsc::unbounded_channel().1,
                 password: TEST_PASSWORD.into(),
                 network_change_rx,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -1553,6 +1687,145 @@ mod tests {
         })
         .await;
         at
+    }
+
+    /// What each end's app check saw, and how each end ended.
+    struct IdentityOutcome {
+        host_saw: Vec<VerifiedPeer>,
+        viewer_saw: Vec<VerifiedPeer>,
+        host: Option<Result<(), TransportError>>,
+        viewer: Option<Result<(), TransportError>>,
+        videos: usize,
+        inputs: usize,
+    }
+
+    /// A session with real device keys; `viewer_expects` is the key the
+    /// viewer was told the host has (as the server would); `viewer_check`
+    /// is the viewer app's say. Runs until both end or `limit`.
+    async fn identity_session(
+        host_key: Arc<crate::identity::DeviceIdentity>,
+        viewer_expects: Option<[u8; 32]>,
+        viewer_check: PeerCheck,
+        limit: Duration,
+    ) -> IdentityOutcome {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (host_link, mut viewer_link) = SignalLink::pair();
+        let viewer_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
+        viewer_link.peer = viewer_expects.map(|k| crate::signal::PeerInfo {
+            device_id: addesk_proto::signal::DeviceId::new("123456789").unwrap(),
+            public_key: k,
+        });
+        let host_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let viewer_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hs = host_seen.clone();
+        let vs = viewer_seen.clone();
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (320, 240),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: mpsc::unbounded_channel().0,
+                input_tx,
+                control_out_rx: mpsc::unbounded_channel().1,
+                control_in_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                max_bitrate_bps: 2_000_000,
+                auth: HostAuth::new(TEST_PASSWORD),
+                identity: host_key,
+                peer_check: Arc::new(move |p| {
+                    hs.lock().unwrap().push(p.clone());
+                    Ok(())
+                }),
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (itx, irx) = mpsc::unbounded_channel::<InputEvent>();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: mpsc::unbounded_channel().0,
+                input_rx: irx,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: TEST_PASSWORD.into(),
+                network_change_rx: mpsc::unbounded_channel().1,
+                identity: viewer_key,
+                peer_check: Arc::new(move |p| {
+                    vs.lock().unwrap().push(p.clone());
+                    viewer_check(p)
+                }),
+            },
+        ));
+        let feeder = tokio::spawn(async move {
+            let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+            let f = solid_frame(320, 240);
+            for i in 0..1000u32 {
+                let _ = itx.send(InputEvent::Key { hid_usage: 0x04, pressed: i % 2 == 0 });
+                if video_tx.send(enc.encode(&f, i % 30 == 0).unwrap().data).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::time::sleep(limit).await;
+        let host = if host.is_finished() { Some(host.await.unwrap()) } else { host.abort(); None };
+        let viewer = if viewer.is_finished() { Some(viewer.await.unwrap()) } else { viewer.abort(); None };
+        feeder.abort();
+        let mut videos = 0;
+        while vrx.try_recv().is_ok() {
+            videos += 1;
+        }
+        let mut inputs = 0;
+        while input_rx.try_recv().is_ok() {
+            inputs += 1;
+        }
+        let host_saw = host_seen.lock().unwrap().clone();
+        let viewer_saw = viewer_seen.lock().unwrap().clone();
+        IdentityOutcome { host_saw, viewer_saw, host, viewer, videos, inputs }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_ends_verify_each_other_and_see_the_same_safety_number() {
+        let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
+        let expected = host_key.public_key();
+        let o = identity_session(host_key, Some(expected), crate::auth::accept_any_peer(), Duration::from_secs(4)).await;
+        assert_eq!(o.host_saw.len(), 1, "host's check ran {} times", o.host_saw.len());
+        assert_eq!(o.viewer_saw.len(), 1, "viewer's check ran {} times", o.viewer_saw.len());
+        assert_eq!(o.viewer_saw[0].public_key, expected, "the viewer saw another key");
+        assert_eq!(o.host_saw[0].safety_number, o.viewer_saw[0].safety_number, "the safety numbers differ");
+        assert!(o.host.is_none() && o.viewer.is_none(), "a side ended: {:?} {:?}", o.host, o.viewer);
+        assert!(o.videos > 0 && o.inputs > 0, "nothing crossed: {} videos, {} inputs", o.videos, o.inputs);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_whose_key_is_not_the_announced_one_is_refused_before_anything_crosses() {
+        // The server (say, a dishonest one) announced a different key.
+        let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
+        let announced = crate::identity::DeviceIdentity::ephemeral().unwrap().public_key();
+        let o = identity_session(host_key, Some(announced), crate::auth::accept_any_peer(), Duration::from_secs(4)).await;
+        assert!(o.viewer_saw.is_empty(), "the viewer's app was asked about a peer that failed");
+        assert!(matches!(o.viewer, Some(Err(TransportError::Identity(_)))), "viewer: {:?}", o.viewer);
+        assert_eq!((o.videos, o.inputs), (0, 0), "something crossed");
+        // The host gets the viewer's goodbye and ends too.
+        assert!(o.host.as_ref().is_some_and(|r| r.is_err()), "host: {:?}", o.host);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_app_can_refuse_a_verified_peer() {
+        let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
+        let refuse: PeerCheck = Arc::new(|_| Err("this device's key has changed since you last connected".into()));
+        let o = identity_session(host_key, None, refuse, Duration::from_secs(4)).await;
+        match &o.viewer {
+            Some(Err(TransportError::Identity(why))) => assert!(why.contains("key has changed"), "{why}"),
+            other => panic!("viewer: {other:?}"),
+        }
+        assert_eq!((o.videos, o.inputs), (0, 0), "something crossed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1677,6 +1950,8 @@ mod tests {
                 estimate_tx,
                 max_bitrate_bps: ceiling,
                 auth: HostAuth::new(TEST_PASSWORD),
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1695,6 +1970,8 @@ mod tests {
                 control_out_rx: corx,
                 password: TEST_PASSWORD.into(),
                 network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
         tokio::spawn(async move { while vrx.recv().await.is_some() {} });
@@ -1776,6 +2053,8 @@ mod tests {
                 estimate_tx,
                 max_bitrate_bps: 12_000_000,
                 auth: HostAuth::new(TEST_PASSWORD),
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
 
@@ -1798,6 +2077,8 @@ mod tests {
                 control_out_rx: viewer_ctrl_rx,
                 password: TEST_PASSWORD.into(),
                 network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
             },
         ));
 

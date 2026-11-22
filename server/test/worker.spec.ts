@@ -128,7 +128,7 @@ describe("authentication", () => {
 });
 
 describe("sessions", () => {
-  it("pairs a viewer with the host and hands both the ICE servers", async () => {
+  it("pairs a viewer with the host and hands both the ICE servers and each other's identity", async () => {
     const hostDevice = await newDevice();
     const viewerDevice = await newDevice();
     const host = await connect(hostDevice, "host");
@@ -139,7 +139,10 @@ describe("sessions", () => {
     const h = await host.nextJson();
     expectType(v, "peer_joined");
     expect(v.ice_servers).toEqual(STUN_ONLY);
-    expect(h).toEqual(v);
+    expect(h.ice_servers).toEqual(v.ice_servers);
+    // Each side is told who the other is: its ID and device key.
+    expect(v.peer).toEqual({ device_id: hostDevice.id, public_key: b64encode(hostDevice.publicKey) });
+    expect(h.peer).toEqual({ device_id: viewerDevice.id, public_key: b64encode(viewerDevice.publicKey) });
   });
 
   it("relays payloads both ways, untouched", async () => {

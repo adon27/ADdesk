@@ -63,7 +63,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
         other => panic!("expected host_offline, got {other:?}"),
     }
 
-    let mut host = HostSignaling::connect(&server(), host_identity, host_id.clone()).await.unwrap();
+    let mut host = HostSignaling::connect(&server(), host_identity.clone(), host_id.clone()).await.unwrap();
     assert_eq!(host.device_id(), &host_id);
 
     let viewer_link = worker::connect_viewer(&server(), &viewer_identity, &viewer_id, &host_id).await.unwrap();
@@ -100,6 +100,9 @@ async fn host_and_viewer_meet_by_id_and_stream() {
             estimate_tx,
             max_bitrate_bps: 4_000_000,
             auth: addesk_core::auth::HostAuth::new("k7m2p9xq"),
+            // The key the server knows for this ID: the viewer is told it and checks it.
+            identity: host_identity.clone(),
+            peer_check: addesk_core::auth::accept_any_peer(),
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -109,7 +112,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
     let viewer_task = tokio::spawn(run_viewer(
         viewer_link,
         ip,
-        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into(), network_change_rx: mpsc::unbounded_channel().1 },
+        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into(), network_change_rx: mpsc::unbounded_channel().1, identity: viewer_identity.clone(), peer_check: addesk_core::auth::accept_any_peer() },
     ));
     tokio::spawn(async move {
         let mut enc = H264Encoder::new(2_000_000, 30.0).unwrap();
@@ -160,7 +163,7 @@ async fn a_relay_only_session_through_the_workers_turn() {
     let ip = routed_ip();
     let (host_identity, host_id) = new_device().await;
     let (viewer_identity, viewer_id) = new_device().await;
-    let mut host = HostSignaling::connect(&server(), host_identity, host_id.clone()).await.unwrap();
+    let mut host = HostSignaling::connect(&server(), host_identity.clone(), host_id.clone()).await.unwrap();
     let mut viewer_link = worker::connect_viewer(&server(), &viewer_identity, &viewer_id, &host_id).await.unwrap();
     let mut host_link = tokio::time::timeout(Duration::from_secs(10), host.next_session())
         .await
@@ -195,6 +198,9 @@ async fn a_relay_only_session_through_the_workers_turn() {
             estimate_tx,
             max_bitrate_bps: 2_000_000,
             auth: addesk_core::auth::HostAuth::new("k7m2p9xq"),
+            // The key the server knows for this ID: the viewer is told it and checks it.
+            identity: host_identity.clone(),
+            peer_check: addesk_core::auth::accept_any_peer(),
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -212,6 +218,8 @@ async fn a_relay_only_session_through_the_workers_turn() {
             control_out_rx: mpsc::unbounded_channel().1,
             password: "k7m2p9xq".into(),
             network_change_rx: mpsc::unbounded_channel().1,
+            identity: viewer_identity.clone(),
+            peer_check: addesk_core::auth::accept_any_peer(),
         },
     ));
     tokio::spawn(async move {

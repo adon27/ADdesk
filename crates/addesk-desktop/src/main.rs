@@ -504,6 +504,8 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
         estimate_tx,
         max_bitrate_bps: bitrate::PROBE_CEILING,
         auth,
+        identity: connect::identity()?,
+        peer_check: connect::peer_check("host", "viewer"),
     };
 
     let transport = move || -> Result<(), String> {
@@ -518,7 +520,7 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
                     Box::new(LanSessions(listener))
                 }
                 HostMode::Id => {
-                    let identity = connect::identity()?;
+                    let identity = handles.identity.clone();
                     let id = connect::register(&identity).await?;
                     let server = connect::server_url();
                     let account = account_cli::account_line(identity.clone(), id.clone()).await;
@@ -995,6 +997,7 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
     let target = host_ip.clone();
+    let device_identity = connect::identity()?;
     use addesk_core::transport::ViewerHandles;
     use tokio::sync::mpsc;
 
@@ -1082,6 +1085,8 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
                     control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
                     password: password.clone(),
                     network_change_rx: watch_network(local_ip),
+                    identity: device_identity.clone(),
+                    peer_check: connect::peer_check("viewer", "host"),
                 },
             )) {
                 let msg = format!("connection ended: {e}");
@@ -1196,6 +1201,7 @@ fn run_view_snapshot(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
     let target = host_ip.clone();
+    let device_identity = connect::identity()?;
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::transport::ViewerHandles;
     use std::time::Duration;
@@ -1263,6 +1269,8 @@ fn run_view_snapshot(
                 control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
                 password: password.clone(),
                 network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
+                identity: device_identity.clone(),
+                peer_check: connect::peer_check("viewer", "host"),
             },
         )) {
             eprintln!("view-snapshot: {e}");
@@ -1403,6 +1411,7 @@ fn run_probe_target(
 fn run_latency_probe(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
     let target = host_ip.clone();
+    let device_identity = connect::identity()?;
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::proto::{ControlMessage, InputEvent, MouseButton};
     use addesk_core::transport::{NetStats, ViewerHandles};
@@ -1470,6 +1479,8 @@ fn run_latency_probe(host_ip: connect::Target) -> Result<(), Box<dyn std::error:
                 control_out_rx: to_host_rx,
                 password: password.clone(),
                 network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
+                identity: device_identity.clone(),
+                peer_check: connect::peer_check("viewer", "host"),
             },
         )) {
             eprintln!("probe: connection ended: {e}");

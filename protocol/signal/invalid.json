@@ -101,7 +101,29 @@
   "peer_joined_without_ice_servers": {
     "as": "server",
     "json": {
-      "type": "peer_joined"
+      "type": "peer_joined",
+      "peer": {
+        "device_id": "987654321",
+        "public_key": "CgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCk"
+      }
+    }
+  },
+  "peer_joined_without_peer": {
+    "as": "server",
+    "json": {
+      "type": "peer_joined",
+      "ice_servers": []
+    }
+  },
+  "peer_joined_short_key": {
+    "as": "server",
+    "json": {
+      "type": "peer_joined",
+      "ice_servers": [],
+      "peer": {
+        "device_id": "987654321",
+        "public_key": "CgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKA"
+      }
     }
   },
   "challenge_short_nonce": {

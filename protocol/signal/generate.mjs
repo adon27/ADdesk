@@ -48,7 +48,11 @@ const messages = {
   welcome: { as: "server", json: { type: "welcome" } },
   peer_joined: {
     as: "server",
-    json: { type: "peer_joined", ice_servers: [{ urls: ["stun:stun.cloudflare.com:3478"] }] },
+    json: {
+      type: "peer_joined",
+      ice_servers: [{ urls: ["stun:stun.cloudflare.com:3478"] }],
+      peer: { device_id: "987654321", public_key: b64(seq(32, 10)) },
+    },
   },
   peer_joined_with_turn: {
     as: "server",
@@ -62,6 +66,7 @@ const messages = {
           credential: "c-example",
         },
       ],
+      peer: { device_id: "123456789", public_key: b64(seq(32, 20)) },
     },
   },
   peer_left: { as: "server", json: { type: "peer_left" } },
@@ -92,7 +97,9 @@ const invalid = {
     json: { type: "hello", role: "host", device_id: "123456789", signature: b64(seq(64, 0)), target_id: "987654321" },
   },
   relay_without_payload: { as: "client", json: { type: "relay" } },
-  peer_joined_without_ice_servers: { as: "server", json: { type: "peer_joined" } },
+  peer_joined_without_ice_servers: { as: "server", json: { type: "peer_joined", peer: { device_id: "987654321", public_key: b64(seq(32, 10)) } } },
+  peer_joined_without_peer: { as: "server", json: { type: "peer_joined", ice_servers: [] } },
+  peer_joined_short_key: { as: "server", json: { type: "peer_joined", ice_servers: [], peer: { device_id: "987654321", public_key: b64(seq(31, 10)) } } },
   challenge_short_nonce: { as: "server", json: { type: "challenge", version: 1, nonce: b64(seq(16, 0)) } },
   // Inside a relay payload, so only the receiving client checks it.
   pake_too_long: { as: "client", worker: false, json: relay({ kind: "pake", message: b64(new Uint8Array(1025)) }) },

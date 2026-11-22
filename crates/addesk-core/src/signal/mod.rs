@@ -18,7 +18,7 @@ pub mod worker;
 
 use tokio::sync::mpsc;
 
-pub use addesk_proto::signal::{IceServer, PeerMessage};
+pub use addesk_proto::signal::{IceServer, PeerInfo, PeerMessage};
 
 /// One session's signaling, as the transport sees it.
 #[derive(Debug)]
@@ -32,6 +32,10 @@ pub struct SignalLink {
     pub ice_servers: Vec<IceServer>,
     /// Which candidates this end offers (all, or relayed only).
     pub policy: crate::nat::CandidatePolicy,
+    /// Who the server says the other end is (its ID and device key). The
+    /// other end must prove it holds that key inside the session (phase 4).
+    /// `None` on a LAN, where no server vouches for anyone.
+    pub peer: Option<PeerInfo>,
 }
 
 impl SignalLink {
@@ -40,8 +44,8 @@ impl SignalLink {
         let (a_tx, b_rx) = mpsc::unbounded_channel();
         let (b_tx, a_rx) = mpsc::unbounded_channel();
         (
-            SignalLink { tx: a_tx, rx: a_rx, ice_servers: Vec::new(), policy: Default::default() },
-            SignalLink { tx: b_tx, rx: b_rx, ice_servers: Vec::new(), policy: Default::default() },
+            SignalLink { tx: a_tx, rx: a_rx, ice_servers: Vec::new(), policy: Default::default(), peer: None },
+            SignalLink { tx: b_tx, rx: b_rx, ice_servers: Vec::new(), policy: Default::default(), peer: None },
         )
     }
 }

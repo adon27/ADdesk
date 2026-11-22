@@ -86,6 +86,12 @@ impl DeviceIdentity {
             .ok_or(IdentityError::NoDataDir)
     }
 
+    /// A new identity kept only in memory (tests, and one-off tools).
+    pub fn ephemeral() -> Result<Self, IdentityError> {
+        let seed: [u8; 32] = random_bytes()?;
+        Ok(Self { key: SigningKey::from_bytes(&seed), path: PathBuf::new() })
+    }
+
     /// Loads the identity from `dir`, or creates and saves a new one there.
     pub fn load_or_create(dir: &Path) -> Result<Self, IdentityError> {
         let path = dir.join(KEY_FILE);

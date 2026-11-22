@@ -57,7 +57,7 @@ fn spawn(stream: TcpStream) -> SignalLink {
         }
         let _ = write.shutdown().await;
     });
-    SignalLink { tx: out_tx, rx: in_rx, ice_servers: Vec::new(), policy: Default::default() }
+    SignalLink { tx: out_tx, rx: in_rx, ice_servers: Vec::new(), policy: Default::default(), peer: None }
 }
 
 /// Writes a length-prefixed frame (u32 little-endian length, then bytes).

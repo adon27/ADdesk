@@ -170,8 +170,10 @@ pub enum ServerMessage {
     /// The other end of the session is here: to a host, a viewer arrived; to
     /// a viewer, it has reached the host. Carries the STUN and TURN servers
     /// for this session, with short-lived TURN credentials when the server
-    /// has a TURN key (none in local testing).
-    PeerJoined { ice_servers: Vec<IceServer> },
+    /// has a TURN key (none in local testing), and who the other end is:
+    /// its ID and device key, which it must prove it holds inside the
+    /// session (phase 4).
+    PeerJoined { ice_servers: Vec<IceServer>, peer: PeerInfo },
     /// The other end of the session left.
     PeerLeft,
     /// A message from the other end of the session, passed through unchanged.
@@ -179,6 +181,16 @@ pub enum ServerMessage {
     /// Something went wrong. The server closes the connection after this
     /// unless the code says otherwise ([`ErrorCode::closes`]).
     Error { code: ErrorCode, message: String },
+}
+
+/// The other end of a session, as the server knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerInfo {
+    pub device_id: DeviceId,
+    /// Its Ed25519 public key.
+    #[serde(with = "b64")]
+    pub public_key: [u8; 32],
 }
 
 /// A STUN or TURN server, in the shape WebRTC's `RTCIceServer` uses.
@@ -394,6 +406,7 @@ mod tests {
                     username: None,
                     credential: None,
                 }],
+                peer: PeerInfo { device_id: id("987654321"), public_key: seq(10) },
             }),
         );
         m.insert(
@@ -410,6 +423,7 @@ mod tests {
                         credential: Some("c-example".into()),
                     },
                 ],
+                peer: PeerInfo { device_id: id("123456789"), public_key: seq(20) },
             }),
         );
         m.insert("peer_left", Server(ServerMessage::PeerLeft));

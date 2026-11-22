@@ -176,11 +176,14 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
     send(ws, serverMessage.welcome());
 
     const servers = await iceServers(this.env);
-    // Either side may have left while the credentials were fetched; then
-    // `left` has told the other one already.
-    if (this.attachment(ws)?.state === "viewer" && this.attachment(host)?.state === "host") {
-      send(host, serverMessage.peerJoined(servers));
-      send(ws, serverMessage.peerJoined(servers));
+    // Each side learns who the other is (ID and device key), which the other
+    // must then prove inside the session. Both keys were checked above.
+    const hostKey = await publicKeyOf(this.env.DB, target);
+    // Either side may have left while these were fetched; then `left` has
+    // told the other one already.
+    if (hostKey && this.attachment(ws)?.state === "viewer" && this.attachment(host)?.state === "host") {
+      send(host, serverMessage.peerJoined(servers, { device_id: device, public_key: b64encode(key!) }));
+      send(ws, serverMessage.peerJoined(servers, { device_id: target, public_key: b64encode(hostKey) }));
     }
   }
 

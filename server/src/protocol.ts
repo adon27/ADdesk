@@ -24,6 +24,12 @@ export type ErrorCode =
   | "no_peer"
   | "internal";
 
+/** The other end of a session: its ID and device key (base64url). */
+export interface PeerInfo {
+  device_id: string;
+  public_key: string;
+}
+
 export interface IceServer {
   urls: string[];
   username?: string;
@@ -117,7 +123,7 @@ export function parseClientMessage(json: unknown): ClientMessage {
 export const serverMessage = {
   challenge: (nonce: Uint8Array) => ({ type: "challenge", version: SIGNAL_VERSION, nonce: b64encode(nonce) }),
   welcome: () => ({ type: "welcome" }),
-  peerJoined: (ice_servers: IceServer[]) => ({ type: "peer_joined", ice_servers }),
+  peerJoined: (ice_servers: IceServer[], peer: PeerInfo) => ({ type: "peer_joined", ice_servers, peer }),
   peerLeft: () => ({ type: "peer_left" }),
   relay: (payload: Record<string, unknown>) => ({ type: "relay", payload }),
   error: (code: ErrorCode, message: string) => ({ type: "error", code, message }),

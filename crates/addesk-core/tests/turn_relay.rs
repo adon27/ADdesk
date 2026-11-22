@@ -168,6 +168,8 @@ async fn a_session_works_with_only_relayed_candidates() {
             estimate_tx,
             max_bitrate_bps: 2_000_000,
             auth: HostAuth::new("k7m2p9xq"),
+            identity: std::sync::Arc::new(addesk_core::identity::DeviceIdentity::ephemeral().unwrap()),
+            peer_check: addesk_core::auth::accept_any_peer(),
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -185,6 +187,8 @@ async fn a_session_works_with_only_relayed_candidates() {
             control_out_rx: mpsc::unbounded_channel().1,
             password: "k7m2p9xq".into(),
             network_change_rx: net_rx,
+            identity: std::sync::Arc::new(addesk_core::identity::DeviceIdentity::ephemeral().unwrap()),
+            peer_check: addesk_core::auth::accept_any_peer(),
         },
     ));
     tokio::spawn(async move {

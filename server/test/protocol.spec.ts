@@ -46,8 +46,8 @@ describe("shared fixtures", () => {
     const built: Record<string, object> = {
       challenge: serverMessage.challenge(b64decode(f.challenge!.json.nonce)!),
       welcome: serverMessage.welcome(),
-      peer_joined: serverMessage.peerJoined(f.peer_joined!.json.ice_servers),
-      peer_joined_with_turn: serverMessage.peerJoined(f.peer_joined_with_turn!.json.ice_servers),
+      peer_joined: serverMessage.peerJoined(f.peer_joined!.json.ice_servers, f.peer_joined!.json.peer),
+      peer_joined_with_turn: serverMessage.peerJoined(f.peer_joined_with_turn!.json.ice_servers, f.peer_joined_with_turn!.json.peer),
       peer_left: serverMessage.peerLeft(),
       server_relay_answer: serverMessage.relay(f.server_relay_answer!.json.payload),
       error_host_offline: serverMessage.error("host_offline", "host is not connected"),

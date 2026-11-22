@@ -114,7 +114,11 @@
             "stun:stun.cloudflare.com:3478"
           ]
         }
-      ]
+      ],
+      "peer": {
+        "device_id": "987654321",
+        "public_key": "CgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCk"
+      }
     }
   },
   "peer_joined_with_turn": {
@@ -135,7 +139,11 @@
           "username": "u-example",
           "credential": "c-example"
         }
-      ]
+      ],
+      "peer": {
+        "device_id": "123456789",
+        "public_key": "FBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM"
+      }
     }
   },
   "peer_left": {

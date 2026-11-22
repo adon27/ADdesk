@@ -111,6 +111,22 @@ pub async fn viewer_link(target: &Target) -> Result<SignalLink, String> {
     Ok(link)
 }
 
+/// What the app does once the other end has proved its identity: shows the
+/// safety number to compare with the other screen. (`me` and `them` are
+/// "host" and "viewer" for the messages.)
+pub fn peer_check(me: &'static str, them: &'static str) -> addesk_core::auth::PeerCheck {
+    Arc::new(move |p: &addesk_core::auth::VerifiedPeer| {
+        let who = match &p.device_id {
+            Some(id) => format!("the {them} (ID {})", id.grouped()),
+            None => format!("the {them}"),
+        };
+        println!("ADdesk {me}: {who} proved its identity.");
+        println!("ADdesk {me}: safety number  {}", p.safety_number);
+        println!("ADdesk {me}: compare it with the other screen; if both show the same number, nobody is in the middle.");
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

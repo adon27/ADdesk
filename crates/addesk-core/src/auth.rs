@@ -278,6 +278,192 @@ impl Drop for PendingAttempt {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Identity proof and safety number (phase 4)
+// ---------------------------------------------------------------------------
+
+/// Prefix of the bytes a device signs to prove its identity in a session.
+const IDENTITY_CONTEXT: &[u8] = b"addesk-identity-v1";
+/// Prefix of the safety-number hash.
+const SAFETY_CONTEXT: &[u8] = b"addesk-safety-v1";
+
+/// Which end signed an identity proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Host,
+    Viewer,
+}
+
+/// The bytes a device signs to prove, inside this DTLS connection, that it
+/// holds its device key: the context, its role, then both DTLS fingerprints
+/// (host's first). A relay that terminates DTLS separately with each side
+/// shows each a different pair, so a proof made for one is worthless on the
+/// other.
+pub fn identity_message(signer: Side, fps: &SessionFingerprints) -> Vec<u8> {
+    let mut h = Sha256::new();
+    put(&mut h, IDENTITY_CONTEXT);
+    put(&mut h, match signer {
+        Side::Host => b"host",
+        Side::Viewer => b"viewer",
+    });
+    put(&mut h, fps.host.hash_func.as_bytes());
+    put(&mut h, &fps.host.bytes);
+    put(&mut h, fps.viewer.hash_func.as_bytes());
+    put(&mut h, &fps.viewer.bytes);
+    h.finalize().to_vec()
+}
+
+/// This device's proof for this session: its public key and its signature.
+pub fn prove_identity(identity: &crate::identity::DeviceIdentity, me: Side, fps: &SessionFingerprints) -> ([u8; 32], [u8; 64]) {
+    (identity.public_key(), identity.sign(&identity_message(me, fps)))
+}
+
+/// Why the other end's identity was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityError {
+    /// The signature does not verify over this connection's fingerprints.
+    BadSignature,
+    /// The key is not the one the server said this device has.
+    UnexpectedKey { expected: [u8; 32], got: [u8; 32] },
+    /// The app refused the peer (for example a changed key for a device met
+    /// before); the message says why.
+    Refused(String),
+}
+
+impl std::fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IdentityError::BadSignature => {
+                write!(f, "the other end could not prove its identity for this connection (someone may be in the middle)")
+            }
+            IdentityError::UnexpectedKey { .. } => {
+                write!(f, "the other end's key is not the one the server announced (someone may be in the middle)")
+            }
+            IdentityError::Refused(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for IdentityError {}
+
+/// Checks the other end's proof. `signer` is the other end's role;
+/// `expected` is the key the server announced for it, if any.
+pub fn verify_identity(
+    signer: Side,
+    fps: &SessionFingerprints,
+    public_key: &[u8; 32],
+    signature: &[u8; 64],
+    expected: Option<&[u8; 32]>,
+) -> Result<(), IdentityError> {
+    if !crate::identity::verify(public_key, &identity_message(signer, fps), signature) {
+        return Err(IdentityError::BadSignature);
+    }
+    if let Some(e) = expected {
+        if e != public_key {
+            return Err(IdentityError::UnexpectedKey { expected: *e, got: *public_key });
+        }
+    }
+    Ok(())
+}
+
+/// The safety number of two devices: 25 digits in 5 groups, the same
+/// whichever end computes it and for every session between them. Two people
+/// read theirs to each other; if they match, nobody is in the middle.
+///
+/// About 83 bits: too many for an attacker to find, by generating keys, one
+/// that gives the same number.
+pub fn safety_number(a: &[u8; 32], b: &[u8; 32]) -> String {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut h = Sha256::new();
+    put(&mut h, SAFETY_CONTEXT);
+    put(&mut h, lo);
+    put(&mut h, hi);
+    let d = h.finalize();
+    (0..5)
+        .map(|i| {
+            let chunk = &d[i * 5..i * 5 + 5];
+            let n = chunk.iter().fold(0u64, |acc, &x| (acc << 8) | x as u64);
+            format!("{:05}", n % 100_000)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The other end of a session, once its proof has been checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPeer {
+    pub public_key: [u8; 32],
+    /// Its ADdesk ID, when the server announced one (not on a LAN).
+    pub device_id: Option<addesk_proto::signal::DeviceId>,
+    /// This device's and the peer's safety number.
+    pub safety_number: String,
+}
+
+/// The app's say on a verified peer (show the safety number, compare with
+/// remembered keys). An `Err` ends the session with that message.
+pub type PeerCheck = std::sync::Arc<dyn Fn(&VerifiedPeer) -> Result<(), String> + Send + Sync>;
+
+/// A [`PeerCheck`] that accepts every verified peer.
+pub fn accept_any_peer() -> PeerCheck {
+    std::sync::Arc::new(|_| Ok(()))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::identity::DeviceIdentity;
+
+    fn fp(tag: u8) -> DtlsFingerprint {
+        DtlsFingerprint { hash_func: "sha-256".into(), bytes: vec![tag; 32] }
+    }
+
+    fn fps(host: u8, viewer: u8) -> SessionFingerprints {
+        SessionFingerprints { host: fp(host), viewer: fp(viewer) }
+    }
+
+    #[test]
+    fn a_proof_verifies_for_its_own_connection_and_role_only() {
+        let id = DeviceIdentity::ephemeral().unwrap();
+        let f = fps(1, 2);
+        let (key, sig) = prove_identity(&id, Side::Host, &f);
+        assert_eq!(verify_identity(Side::Host, &f, &key, &sig, Some(&key)), Ok(()));
+        assert_eq!(verify_identity(Side::Host, &f, &key, &sig, None), Ok(()));
+        // Another connection (a relay shows different fingerprints).
+        assert_eq!(verify_identity(Side::Host, &fps(9, 2), &key, &sig, None), Err(IdentityError::BadSignature));
+        assert_eq!(verify_identity(Side::Host, &fps(1, 9), &key, &sig, None), Err(IdentityError::BadSignature));
+        // Replayed as the other role.
+        assert_eq!(verify_identity(Side::Viewer, &f, &key, &sig, None), Err(IdentityError::BadSignature));
+    }
+
+    #[test]
+    fn a_valid_proof_with_a_key_the_server_did_not_announce_is_refused() {
+        let real = DeviceIdentity::ephemeral().unwrap();
+        let impostor = DeviceIdentity::ephemeral().unwrap();
+        let f = fps(1, 2);
+        let (key, sig) = prove_identity(&impostor, Side::Viewer, &f);
+        let r = verify_identity(Side::Viewer, &f, &key, &sig, Some(&real.public_key()));
+        assert!(matches!(r, Err(IdentityError::UnexpectedKey { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn the_safety_number_is_symmetric_stable_and_key_dependent() {
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        let n = safety_number(&a, &b);
+        assert_eq!(n, safety_number(&b, &a), "not the same from both ends");
+        assert_eq!(n.len(), 29);
+        assert!(n.split(' ').all(|g| g.len() == 5 && g.bytes().all(|c| c.is_ascii_digit())), "{n}");
+        assert_ne!(n, safety_number(&a, &[3u8; 32]));
+        // Pinned, so a change to the derivation is noticed (both ends must agree).
+        assert_eq!(n, SAFETY_VECTOR, "safety number derivation changed");
+    }
+
+    /// safety_number([1; 32], [2; 32]), computed independently with Node's
+    /// SHA-256 from the same definition. Change only on purpose (every
+    /// user's numbers would change too).
+    const SAFETY_VECTOR: &str = "47776 26461 97001 56505 96573";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
