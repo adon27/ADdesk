@@ -9,6 +9,10 @@
 //!   `cargo run -p addesk-desktop --release` (defaults to loopback)
 //!   `cargo run -p addesk-desktop --release -- loopback`
 
+// The host-side helpers (bitrate, parts of stats) are Windows-only until the
+// Linux host (phase 5).
+#![cfg_attr(not(windows), allow(dead_code))]
+
 // The window is defined in `ui/main.slint` and compiled by `build.rs`.
 slint::include_modules!();
 
@@ -35,7 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .try_init();
     }
 
-    let mode = std::env::args().nth(1).unwrap_or_else(|| "loopback".to_string());
+    // Without a mode: the loopback demo on Windows. On Linux (the viewer only,
+    // so far) ask which device to view, so a double-clicked AppImage is useful.
+    let Some(mode) = std::env::args().nth(1) else {
+        #[cfg(windows)]
+        return run_loopback_app();
+        #[cfg(not(windows))]
+        return run_view_app(ask_target()?);
+    };
     match mode.as_str() {
         "loopback" => run_loopback_app(),
         "snapshot" => {
@@ -121,6 +132,25 @@ fn target_arg(n: usize, usage: &str) -> connect::Target {
     }
 }
 
+/// Asks on the console which device to view, until the answer parses.
+#[cfg(not(windows))]
+fn ask_target() -> std::io::Result<connect::Target> {
+    use std::io::Write;
+    println!("ADdesk {} viewer (this build can view other devices; sharing this screen comes later)", env!("CARGO_PKG_VERSION"));
+    loop {
+        print!("ADdesk ID or IP address of the device to view: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            std::process::exit(2); // no console
+        }
+        match connect::Target::parse(line.trim()) {
+            Ok(t) => return Ok(t),
+            Err(e) => println!("{e}"),
+        }
+    }
+}
+
 /// The fixed TCP port the host listens on for LAN signaling.
 const SIGNALING_PORT: u16 = addesk_core::signal::lan::DEFAULT_PORT;
 
@@ -172,7 +202,6 @@ fn viewer_password() -> std::io::Result<String> {
 
 /// A viewer session: reaches the host (by ID through the Worker, or by IP on
 /// the LAN), then runs.
-#[cfg(windows)]
 async fn run_viewer_to(
     target: connect::Target,
     local_ip: std::net::IpAddr,
@@ -325,7 +354,6 @@ fn initial_frame(
 ///
 /// Returns the buffer (which is `Send`) rather than a `slint::Image` (which is
 /// not), so it can be moved to the UI thread and turned into an image there.
-#[cfg(windows)]
 fn bgra_frame_to_rgba_buffer(
     frame: &addesk_capture::Frame,
 ) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
@@ -503,7 +531,10 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) =
                 capture_encode_loop(capture, (width, height), video_tx, force_key_rx, ctrl_out_tx, estimate_rx)
             {
-                eprintln!("capture/encode stopped: {e}");
+                // Without capture a host would still take viewers and their
+                // passwords but never show a picture; better to stop and say so.
+                eprintln!("ADdesk host: screen capture stopped for good ({e}); exiting");
+                std::process::exit(3);
             }
         })?;
 
@@ -1006,7 +1037,6 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 /// Runs the viewer: connects to a host, and displays the decoded remote screen
 /// in a Slint window. The transport runs on a tokio runtime on one thread; a
 /// decode thread turns received frames into images for the UI.
-#[cfg(windows)]
 fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
     let target = host_ip.clone();
@@ -1113,7 +1143,6 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
 }
 
 /// One decoded frame, reported by the decode thread to the stats thread.
-#[cfg(windows)]
 struct FrameSample {
     encoded_bytes: usize,
     decode: std::time::Duration,
@@ -1121,7 +1150,6 @@ struct FrameSample {
 
 /// Receives encoded frames, decodes them, posts images to the UI thread, and
 /// reports each frame to the stats thread.
-#[cfg(windows)]
 fn decode_display_loop(
     mut video_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     samples: std::sync::mpsc::Sender<FrameSample>,
@@ -1163,7 +1191,6 @@ fn decode_display_loop(
 /// Merges frame samples, host control messages and network stats into the
 /// overlay text about once a second. Also passes `ScreenInfo` to the UI, which
 /// needs the remote size to map the pointer onto the picture.
-#[cfg(windows)]
 fn stats_loop(
     samples: std::sync::mpsc::Receiver<FrameSample>,
     mut control_rx: tokio::sync::mpsc::UnboundedReceiver<addesk_core::proto::ControlMessage>,
@@ -1207,7 +1234,6 @@ fn stats_loop(
 
 /// Connects as a viewer, decodes the first received frame, writes it to `path`
 /// and returns. Used to verify the host->viewer path end to end without a window.
-#[cfg(windows)]
 fn run_view_snapshot(
     host_ip: connect::Target,
     path: &str,
@@ -1753,14 +1779,6 @@ fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(1);
 }
 
-#[cfg(not(windows))]
-fn run_view_snapshot(
-    _host_ip: connect::Target,
-    _path: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("view-snapshot is Windows-only in phase 1");
-    std::process::exit(1);
-}
 
 #[cfg(not(windows))]
 fn run_snapshot(_path: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -1774,10 +1792,3 @@ fn run_host_app(_mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(1);
 }
 
-#[cfg(not(windows))]
-fn run_view_app(_host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
-    // The viewer could run on other platforms later; it needs no capturer, only
-    // a decoder and a window. Gated for now to keep phase 1 Windows-only.
-    eprintln!("view is Windows-only in phase 1");
-    std::process::exit(1);
-}

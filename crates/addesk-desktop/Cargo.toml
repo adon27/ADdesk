@@ -10,7 +10,9 @@ addesk-core.workspace = true
 addesk-capture.workspace = true
 addesk-codec.workspace = true
 addesk-input.workspace = true
-slint = "1.19"
+# renderer-software: a fallback for machines without OpenGL
+# (SLINT_BACKEND=winit-software).
+slint = { version = "1.19", features = ["renderer-software"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 # Diagnostics only: prints str0m's and our tracing output when RUST_LOG is set.

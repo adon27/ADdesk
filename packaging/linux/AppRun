@@ -1,0 +1,18 @@
+#!/bin/sh
+# ADdesk AppImage entry point. Adds a bundled library to the search path
+# only when the system has none: a system's own (newer) copy must win, since
+# an old xkbcommon cannot read newer keyboard files (seen on openSUSE
+# Tumbleweed), but some minimal X11 systems lack libxkbcommon-x11.
+HERE="$(dirname "$(readlink -f "$0")")"
+LDCONFIG="$(command -v ldconfig 2>/dev/null || echo /sbin/ldconfig)"
+has_lib() {
+    "$LDCONFIG" -p 2>/dev/null | grep -q "^[[:space:]]*$1 "
+}
+# libxkbcommon-x11 reaches into libxkbcommon's internals, so the two must be
+# the same version (a bundled -x11 with the system's newer core crashed):
+# use the bundled pair if either is missing, otherwise the system's.
+if ! has_lib libxkbcommon.so.0 || ! has_lib libxkbcommon-x11.so.0; then
+    LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/fallback/xkbcommon"
+    export LD_LIBRARY_PATH
+fi
+exec "$HERE/usr/bin/addesk-desktop" "$@"
