@@ -1,0 +1,220 @@
+// ADdesk look (docs/design-direction.md): colours, type, and the small parts
+// every screen is built from. Values are the mockups' own.
+
+export global Theme {
+    // Surfaces, darkest first.
+    out property <color> window: #0B0D12;
+    out property <color> surface: #12151C;
+    out property <color> raised: #181C26;
+    out property <color> remote-backdrop: #1B2130;
+    // Strokes, quietest first.
+    out property <color> stroke-1: #232836;
+    out property <color> stroke-2: #2A3040;
+    out property <color> stroke-3: #343B4E;
+    // Text.
+    out property <color> text: #F2F4F8;
+    out property <color> text-secondary: #C5CBD8;
+    out property <color> text-muted: #A3ABBD;
+    out property <color> placeholder: #7A8296;
+    // Accent: the fill takes white text; the text colour sits on dark surfaces.
+    out property <color> accent: #1F6BFF;
+    out property <color> accent-text: #6EA8FF;
+    out property <color> accent-container: #14264D;
+    out property <color> on-accent-container: #A9C8FF;
+    // States.
+    out property <color> success: #5BD68F;
+    out property <color> warning: #F5C97A;
+    out property <color> warning-fill: #2A2110;
+    out property <color> warning-stroke: #5C4718;
+    out property <color> danger: #D93A32;
+    // Glass (no blur in Slint: the translucent fill and its stroke).
+    out property <color> glass: #0E1118C7;
+    out property <color> glass-stroke: #FFFFFF24;
+
+    // Type sizes.
+    out property <length> page-heading: 28px;
+    out property <length> card-heading: 15px;
+    out property <length> body: 14px;
+    out property <length> label: 12px;
+    out property <length> device-id: 34px;
+}
+
+// Line icons from the mockups (24x24 viewbox, 2px round stroke).
+export global Icons {
+    out property <string> monitor: "M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M8 20h8 M12 16v4";
+    out property <string> arrow-right: "M5 12h14 M13 6l6 6-6 6";
+    out property <string> copy: "M11 9h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z M5 15V6a2 2 0 0 1 2-2h9";
+    out property <string> refresh: "M20 11a8 8 0 1 0-2.3 5.7 M20 4v7h-7";
+    out property <string> lock: "M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z M8 11V8a4 4 0 0 1 8 0v3";
+    out property <string> fullscreen: "M4 9V4h5 M20 9V4h-5 M4 15v5h5 M20 15v5h-5";
+    out property <string> close: "M6 6l12 12 M18 6L6 18";
+    out property <string> eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0z";
+}
+
+export component Icon inherits Path {
+    in property <string> d;
+    in property <color> color: Theme.text;
+    commands: root.d;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    width: 18px;
+    height: 18px;
+    stroke: root.color;
+    stroke-width: 2px;
+    stroke-line-cap: round;
+    fill: transparent;
+}
+
+// A fully rounded button. `kind`: "primary" (accent fill, glow), "quiet"
+// (outline), "tonal" (accent container), "danger", "ghost" (no fill).
+export component PillButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> icon-after: false;
+    in property <string> kind: "quiet";
+    in property <bool> enabled: true;
+    in property <length> pill-height: 44px;
+    in property <length> font-size: 14px;
+    callback clicked();
+
+    height: root.pill-height;
+    min-width: row.preferred-width;
+    horizontal-stretch: 0;
+    property <length> pad: root.kind == "primary" ? 26px : 18px;
+    border-radius: self.height / 2;
+    background: root.kind == "primary" ? (touch.pressed ? Theme.accent.darker(15%) : touch.has-hover ? Theme.accent.brighter(8%) : Theme.accent)
+        : root.kind == "danger" ? (touch.pressed ? Theme.danger.darker(15%) : Theme.danger)
+        : root.kind == "tonal" ? Theme.accent-container
+        : touch.has-hover ? #FFFFFF10 : transparent;
+    border-width: root.kind == "quiet" ? 1px : 0px;
+    border-color: Theme.stroke-3;
+    opacity: root.enabled ? 1 : 0.45;
+    drop-shadow-blur: root.kind == "primary" ? 28px : 0px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: root.kind == "primary" ? #1F6BFF73 : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    property <color> fg: root.kind == "primary" || root.kind == "danger" ? #FFFFFF
+        : root.kind == "tonal" ? Theme.on-accent-container : Theme.text;
+
+    row := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        padding-left: root.pad;
+        padding-right: root.pad;
+        if root.icon != "" && !root.icon-after: Icon { d: root.icon; color: root.fg; y: (parent.height - self.height) / 2; }
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: root.font-size;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        if root.icon != "" && root.icon-after: Icon { d: root.icon; color: root.fg; y: (parent.height - self.height) / 2; }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A round 44px button with only an icon; `label` names it for screen readers.
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    callback clicked();
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: touch.pressed ? Theme.stroke-2 : touch.has-hover ? Theme.raised : Theme.surface;
+    border-width: 1px;
+    border-color: Theme.stroke-2;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Icon { d: root.icon; color: Theme.text-secondary; }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A card on the main surface.
+export component Card inherits Rectangle {
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.stroke-2;
+    border-radius: 20px;
+}
+
+// A glass surface floating over the remote screen.
+export component Glass inherits Rectangle {
+    background: Theme.glass;
+    border-width: 1px;
+    border-color: Theme.glass-stroke;
+    drop-shadow-blur: 36px;
+    drop-shadow-offset-y: 12px;
+    drop-shadow-color: #00000080;
+}
+
+// A text field with the accent underline. `password` hides what is typed.
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> password: false;
+    in property <length> font-size: 18px;
+    in property <length> field-height: 48px;
+    in property <string> label;
+    in-out property <string> text <=> input.text;
+    callback accepted();
+    callback edited();
+    height: root.field-height;
+    horizontal-stretch: 1;
+    border-radius: 12px;
+    background: Theme.window;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.stroke-3;
+    // The accent underline.
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        x: 6px;
+        width: parent.width - 12px;
+        background: Theme.accent;
+    }
+    if root.text == "": Text {
+        x: 16px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.placeholder;
+        font-size: root.font-size;
+        vertical-alignment: center;
+    }
+    input := TextInput {
+        x: 16px;
+        width: parent.width - 32px;
+        height: parent.height;
+        color: Theme.text;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        input-type: root.password ? InputType.password : InputType.text;
+        single-line: true;
+        accessible-label: root.label;
+        accepted => { root.accepted(); }
+        edited => { root.edited(); }
+    }
+    public function focus-field() {
+        input.focus();
+    }
+}
+
+// A small coloured dot (status).
+export component Dot inherits Rectangle {
+    in property <color> tint: Theme.success;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: root.tint;
+}

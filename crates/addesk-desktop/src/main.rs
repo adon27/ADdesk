@@ -13,6 +13,7 @@
 slint::include_modules!();
 
 mod account_cli;
+mod app;
 mod bitrate;
 mod connect;
 mod stats;
@@ -43,13 +44,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .try_init();
     }
 
-    // Without a mode: the loopback demo on Windows. On Linux (the viewer only,
-    // so far) ask which device to view, so a double-clicked AppImage is useful.
+    // No arguments: the app. On Linux without any display, ask on the
+    // console which device to view instead.
     let Some(mode) = std::env::args().nth(1) else {
-        #[cfg(windows)]
-        return run_loopback_app();
         #[cfg(not(windows))]
-        return run_view_app(ask_target()?);
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return run_view_app(ask_target()?);
+        }
+        return app::run_app();
     };
     match mode.as_str() {
         "loopback" => run_loopback_app(),
@@ -62,11 +64,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             run_snapshot(&path)
         }
         // Reachable by ADdesk ID through the signaling Worker (ADDESK_SERVER).
-        "host" => run_host_app(HostMode::Id),
+        "host" => run_host_app(HostMode::Id, None),
         // Reachable by IP on the LAN only (phase 1 behaviour).
-        "host-lan" => run_host_app(HostMode::Lan),
+        "host-lan" => run_host_app(HostMode::Lan, None),
         // A LAN host that also shows the latency probe's square on this screen.
-        "probe-host" => run_host_app(HostMode::ProbeLan),
+        "probe-host" => run_host_app(HostMode::ProbeLan, None),
         "view" => {
             // An ADdesk ID ("123 456 789", quoted, or 123456789) or a LAN IP.
             let target = target_arg(2, "usage: addesk-desktop view <ID or host-ip>");
@@ -91,6 +93,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             run_view_snapshot(target, &path, typed)
         }
         "inject-selftest" => run_inject_selftest(),
+        // Renders one app screen with sample data to a PNG (checking the look).
+        "ui-snapshot" => {
+            let args: Vec<String> = std::env::args().collect();
+            match (args.get(2), args.get(3)) {
+                (Some(screen), Some(path)) => app::ui_snapshot(screen, path),
+                _ => Err("usage: addesk-desktop ui-snapshot <home|password|session|ended|bar> <file.png>".into()),
+            }
+        }
         // The ADdesk account (phase 3): signup, login, status, devices, ...
         "account" => account_cli::run(std::env::args().skip(2).collect()),
         // Remembered device keys (phase 4): list, verify <ID>, forget <ID>.
@@ -454,7 +464,7 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// WebRTC, one after another. Capture/encode runs on a dedicated thread. The
 /// transport runs on a tokio runtime on this thread, or, for the probe, on
 /// another thread while this one shows the probe's square ([`run_probe_target`]).
-fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
+fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_capture::resilient::ResilientCapture;
     use addesk_core::proto::ControlMessage;
     use addesk_core::transport::{run_host_session, HostHandles};
@@ -494,16 +504,38 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => addesk_core::identity::connection_password()?,
     };
+    let (ui_events, mut ui_commands) = match ui {
+        Some(u) => (Some(u.events), Some(u.commands)),
+        None => (None, None),
+    };
+    let report = {
+        let events = ui_events.clone();
+        move |e: app::HostEvent| {
+            if let Some(tx) = &events {
+                let _ = tx.send(e);
+            }
+        }
+    };
+    report(app::HostEvent::Password(group_password(&password)));
+    // Who passed the identity check last: named in the being-controlled bar
+    // once they also give the right password.
+    let last_viewer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel();
     let auth = addesk_core::auth::HostAuth {
         events: Some(auth_tx),
         ..addesk_core::auth::HostAuth::new(password.clone())
     };
+    let auth_report = report.clone();
+    let who = last_viewer.clone();
     std::thread::Builder::new().name("auth-log".to_string()).spawn(move || {
         use addesk_core::auth::AuthEvent;
         while let Some(event) = auth_rx.blocking_recv() {
             match event {
-                AuthEvent::Accepted => println!("ADdesk host: viewer gave the right password"),
+                AuthEvent::Accepted => {
+                    println!("ADdesk host: viewer gave the right password");
+                    let name = who.lock().map(|w| w.clone()).unwrap_or_default();
+                    auth_report(app::HostEvent::Controlled(name));
+                }
                 AuthEvent::Failed { failures, retry_after } => println!(
                     "ADdesk host: WRONG PASSWORD from a viewer ({failures} in a row); next attempt allowed in {} s",
                     retry_after.as_secs()
@@ -542,6 +574,8 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     // Control messages from the viewer (only the latency probe uses them).
     let (ctrl_in_tx, ctrl_in_rx) = mpsc::unbounded_channel::<ControlMessage>();
     let probe_to_viewer = ctrl_out_tx.clone();
+    // Disconnect from the app says goodbye to the viewer first.
+    let bye_tx = ctrl_out_tx.clone();
 
     std::thread::Builder::new()
         .name("capture-encode".to_string())
@@ -567,7 +601,20 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
         max_bitrate_bps: bitrate::PROBE_CEILING,
         auth,
         identity: connect::identity()?,
-        peer_check: connect::peer_check("host", "viewer"),
+        peer_check: {
+            let check = connect::peer_check("host", "viewer");
+            let who = last_viewer.clone();
+            std::sync::Arc::new(move |p: &addesk_core::auth::VerifiedPeer| {
+                check(p)?;
+                if let Ok(mut w) = who.lock() {
+                    *w = match &p.device_id {
+                        Some(id) => format!("ID {}", id.grouped()),
+                        None => "A device on your network".to_string(),
+                    };
+                }
+                Ok(())
+            })
+        },
     };
 
     let transport = move || -> Result<(), String> {
@@ -579,6 +626,7 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
                     let listener = tokio::net::TcpListener::bind(std::net::SocketAddr::new(ip, SIGNALING_PORT))
                         .await
                         .map_err(|e| e.to_string())?;
+                    report(app::HostEvent::Online(ip.to_string()));
                     Box::new(LanSessions(listener))
                 }
                 HostMode::Id => {
@@ -594,19 +642,65 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
                     println!("ADdesk host: {account}");
                     println!("ADdesk host: on the other PC run:  addesk-desktop view {}", id.grouped());
                     println!("ADdesk host: waiting for viewers ...");
+                    report(app::HostEvent::Online(id.grouped()));
                     Box::new(signaling)
                 }
             };
+            let mut new_password = false;
             loop {
-                let Some(mut link) = sessions.next().await? else {
+                // A new password asked for by the app: only between sessions,
+                // as the running session holds the current one.
+                if std::mem::take(&mut new_password) {
+                    let p = addesk_core::identity::connection_password().map_err(|e| e.to_string())?;
+                    report(app::HostEvent::Password(group_password(&p)));
+                    handles.auth.password = p;
+                }
+                let next = sessions.next();
+                let next = match ui_commands.as_mut() {
+                    None => next.await?,
+                    Some(rx) => tokio::select! {
+                        l = next => l?,
+                        c = rx.recv() => match c {
+                            Some(app::HostCommand::NewPassword) => {
+                                new_password = true;
+                                continue;
+                            }
+                            Some(app::HostCommand::Disconnect) => continue,
+                            None => return Ok(()), // the app has closed
+                        },
+                    },
+                };
+                let Some(mut link) = next else {
                     return Err("the ADdesk server no longer accepts this host".into());
                 };
                 link.policy = connect::policy();
                 // A fresh injector per session: when the session ends its
                 // channel closes and every key still held is released.
                 handles.input_tx = spawn_injector()?;
-                let result = run_host_session(link, ip, (width, height), &mut handles).await;
+                let result = match ui_commands.as_mut() {
+                    None => run_host_session(link, ip, (width, height), &mut handles).await,
+                    Some(rx) => {
+                        // Disconnect from the app drops the session.
+                        let session = run_host_session(link, ip, (width, height), &mut handles);
+                        tokio::pin!(session);
+                        loop {
+                            tokio::select! {
+                                r = &mut session => break r,
+                                c = rx.recv() => match c {
+                                    Some(app::HostCommand::NewPassword) => new_password = true,
+                                    Some(app::HostCommand::Disconnect) | None => {
+                                        // Tell the viewer, give it a moment to arrive, then end.
+                                        let _ = bye_tx.send(ControlMessage::Bye);
+                                        let wait = std::time::Duration::from_millis(500);
+                                        break tokio::time::timeout(wait, &mut session).await.unwrap_or(Ok(()));
+                                    }
+                                },
+                            }
+                        }
+                    }
+                };
                 handles.input_tx = mpsc::unbounded_channel().0;
+                report(app::HostEvent::SessionEnded);
                 match result {
                     Ok(()) => println!("ADdesk host: session ended"),
                     Err(e) => println!("ADdesk host: session ended: {e}"),
@@ -1092,11 +1186,27 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 // Viewer: show a remote host's screen.
 // ---------------------------------------------------------------------------
 
-/// Runs the viewer: connects to a host, and displays the decoded remote screen
-/// in a Slint window. The transport runs on a tokio runtime on one thread; a
-/// decode thread turns received frames into images for the UI.
+/// Runs the viewer from the command line (`view`): asks for the password,
+/// opens the session window and returns when it closes.
 fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
+    let _session = open_session(host_ip, password, std::rc::Rc::new(|| {
+        let _ = slint::quit_event_loop();
+    }))?;
+    slint::run_event_loop_until_quit()?;
+    Ok(())
+}
+
+/// Opens a session window and connects it to a host: the window shows the
+/// decoded remote screen and sends mouse and keyboard back. The transport runs
+/// on a tokio runtime on its own thread; a decode thread turns received frames
+/// into images. Disconnect (or closing the window) ends the transport and
+/// calls `on_close`. Used by `view` and by the app's Home.
+pub(crate) fn open_session(
+    host_ip: connect::Target,
+    password: String,
+    on_close: std::rc::Rc<dyn Fn()>,
+) -> Result<MainWindow, Box<dyn std::error::Error>> {
     let target = host_ip.clone();
     let device_identity = connect::identity()?;
     use addesk_core::transport::ViewerHandles;
@@ -1106,8 +1216,9 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
     use addesk_input::scancode::text_to_hid;
 
     let ui = MainWindow::new()?;
-    ui.set_window_title(format!("ADdesk — viewing {host_ip}").into());
-    ui.set_stats(format!("connecting to {host_ip} ...").into());
+    ui.set_window_title(format!("ADdesk — {host_ip}").into());
+    ui.set_device_label(format!("{host_ip}").into());
+    ui.set_stats(format!("connecting to {host_ip} …").into());
     let weak = ui.as_weak();
     let local_ip = local_ipv4();
 
@@ -1150,10 +1261,43 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
         }
     });
 
+    // Full screen, Disconnect and closing the window.
+    let w = ui.as_weak();
+    ui.on_toggle_fullscreen(move || {
+        if let Some(ui) = w.upgrade() {
+            let full = !ui.window().is_fullscreen();
+            ui.window().set_fullscreen(full);
+            ui.set_fullscreen(full);
+        }
+    });
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel = std::rc::Rc::new(std::cell::RefCell::new(Some(cancel_tx)));
+    let end = {
+        let w = ui.as_weak();
+        let cancel = cancel.clone();
+        move || {
+            if let Some(tx) = cancel.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            if let Some(ui) = w.upgrade() {
+                let _ = ui.hide();
+            }
+            on_close();
+        }
+    };
+    let end = std::rc::Rc::new(end);
+    let e = end.clone();
+    ui.on_disconnect(move || e());
+    let e = end.clone();
+    ui.window().on_close_requested(move || {
+        e();
+        slint::CloseRequestResponse::HideWindow
+    });
+
     let (net_tx, net_rx) = mpsc::unbounded_channel();
     let (sample_tx, sample_rx) = std::sync::mpsc::channel();
 
-    // Decode + display thread, and the stats thread that feeds the overlay.
+    // Decode + display thread, and the stats thread that feeds the chip.
     let weak_stats = ui.as_weak();
     std::thread::Builder::new()
         .name("decode-display".to_string())
@@ -1161,6 +1305,16 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
     std::thread::Builder::new()
         .name("stats".to_string())
         .spawn(move || stats_loop(sample_rx, control_rx, net_rx, weak_stats))?;
+
+    // The host's proof of identity puts the safety number in the title bar.
+    let check = connect::peer_check("viewer", "host");
+    let w = ui.as_weak();
+    let peer_check: addesk_core::auth::PeerCheck = std::sync::Arc::new(move |p| {
+        check(p)?;
+        let label = format!("End-to-end encrypted · safety number {}", p.safety_number);
+        let _ = w.upgrade_in_event_loop(move |ui| ui.set_secure_label(label.into()));
+        Ok(())
+    });
 
     // Transport thread (tokio).
     let weak_err = ui.as_weak();
@@ -1175,7 +1329,7 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
                 }
             };
             let addr = target.clone();
-            if let Err(e) = rt.block_on(run_viewer_to(
+            let session = run_viewer_to(
                 addr,
                 local_ip,
                 ViewerHandles {
@@ -1187,17 +1341,31 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
                     password: password.clone(),
                     network_change_rx: watch_network(local_ip),
                     identity: device_identity.clone(),
-                    peer_check: connect::peer_check("viewer", "host"),
+                    peer_check,
                 },
-            )) {
-                let msg = format!("connection ended: {e}");
-                eprintln!("viewer: {msg}");
-                let _ = weak_err.upgrade_in_event_loop(move |ui| ui.set_stats(msg.into()));
-            }
+            );
+            let result = rt.block_on(async move {
+                tokio::select! {
+                    r = session => Some(r),
+                    _ = cancel_rx => None, // the user disconnected
+                }
+            });
+            let msg = match result {
+                None => return,
+                Some(Ok(())) => {
+                    eprintln!("viewer: the session has ended");
+                    "The session has ended.".to_string()
+                }
+                Some(Err(e)) => {
+                    eprintln!("viewer: connection ended: {e}");
+                    format!("Connection ended: {e}")
+                }
+            };
+            let _ = weak_err.upgrade_in_event_loop(move |ui| ui.set_ended(msg.into()));
         })?;
 
-    ui.run()?;
-    Ok(())
+    ui.show()?;
+    Ok(ui)
 }
 
 /// One decoded frame, reported by the decode thread to the stats thread.

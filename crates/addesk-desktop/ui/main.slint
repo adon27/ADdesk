@@ -1,20 +1,33 @@
-// ADdesk window. Shows one decoded frame scaled to fit, with a small statistics
-// overlay. In viewer mode it also captures mouse and keyboard and hands them to
-// Rust, which sends them to the host. Driven from Rust via the properties below.
+// ADdesk session window ("Session" mockup in docs/design-direction.md): the
+// remote screen scaled to fit, a slim title bar, a floating toolbar and a
+// status chip. It captures mouse and keyboard over the picture and hands them
+// to Rust, which sends them to the host. Driven from Rust via the properties.
+
+import { Theme, Icons, Icon, PillButton, Glass, Dot } from "theme.slint";
+export { HomeWindow, RecentDevice } from "home.slint";
+export { ControlledBar } from "bar.slint";
 
 export component MainWindow inherits Window {
     in property <string> window-title: "ADdesk";
     title: root.window-title;
     preferred-width: 1280px;
-    preferred-height: 720px;
-    background: #0b0d12;
+    preferred-height: 800px;
+    background: Theme.window;
     forward-focus: keys;
 
     in property <image> frame;
+    // The status chip: one line, and more lines when clicked.
     in property <string> stats: "starting…";
-    // Multi-line statistics, shown when the overlay is expanded (click it).
     in property <string> stats-detail: "";
     in-out property <bool> stats-expanded: false;
+
+    // Title bar: who this is, and how the connection is protected.
+    in property <string> device-label: "";
+    in property <string> secure-label: "";
+    // Set when the connection has ended (or failed); shown over the picture.
+    in property <string> ended: "";
+    // Full screen hides the title bar (Rust switches the window itself).
+    in property <bool> fullscreen: false;
 
     // Size of the remote screen, from ScreenInfo. 0 until known.
     in property <int> remote-width: 0;
@@ -30,6 +43,8 @@ export component MainWindow inherits Window {
     callback special-key(int, bool);
     // Any other key, as the text Slint reports; Rust maps it to a HID code.
     callback text-key(string, bool);
+    callback toggle-fullscreen();
+    callback disconnect();
 
     // Where the picture sits inside the area (image-fit: contain letterboxes it).
     property <float> area-w: area.width / 1px;
@@ -41,6 +56,11 @@ export component MainWindow inherits Window {
     property <float> disp-h: max(root.rh * root.fit, 1);
     property <float> frac-x: clamp((area.mouse-x / 1px - (root.area-w - root.disp-w) / 2) / root.disp-w, 0, 1);
     property <float> frac-y: clamp((area.mouse-y / 1px - (root.area-h - root.disp-h) / 2) / root.disp-h, 0, 1);
+
+    // The toolbar shows at the start and when the pointer nears the top, then
+    // hides again after a few seconds unless the pointer is on it.
+    in-out property <bool> toolbar-shown: true;
+    property <length> bar-h: root.fullscreen ? 0px : 48px;
 
     keys := FocusScope {
         width: 100%;
@@ -55,65 +75,174 @@ export component MainWindow inherits Window {
             accept
         }
 
-        // The picture, scaled to fit the window with the aspect ratio kept.
-        Image {
-            width: 100%;
-            height: 100%;
-            source: root.frame;
-            image-fit: contain;
-        }
-
-        // Covers the whole window to catch the mouse (the stats pill below sits
-        // on top of it, so clicks on the pill stay local).
-        area := TouchArea {
-            width: 100%;
-            height: 100%;
-            moved => {
-                root.mouse-moved(root.frac-x, root.frac-y);
-            }
-            pointer-event(event) => {
-                if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.up) {
-                    root.mouse-button(
-                        root.frac-x,
-                        root.frac-y,
-                        event.button == PointerEventButton.left ? 0
-                            : event.button == PointerEventButton.right ? 1 : 2,
-                        event.kind == PointerEventKind.down);
-                }
-                // Keep keyboard focus on the window after a click.
-                keys.focus();
-            }
-            scroll-event(event) => {
-                // One notch is roughly 120 logical pixels on Windows; keep the sign.
-                root.mouse-wheel(
-                    event.delta-x > 0px ? 1 : event.delta-x < 0px ? -1 : 0,
-                    event.delta-y > 0px ? 1 : event.delta-y < 0px ? -1 : 0);
-                accept
-            }
-        }
-
-        // The stats overlay in the top-left corner. Clicking it toggles the
-        // detailed view; those clicks are not sent to the host.
-        Rectangle {
-            x: 10px;
-            y: 10px;
-            width: label.preferred-width + 20px;
-            height: label.preferred-height + 12px;
-            background: #000000cc;
-            border-radius: 6px;
-            label := Text {
-                x: 10px;
-                y: 6px;
-                text: root.stats-expanded && root.stats-detail != "" ? root.stats-detail : root.stats;
-                color: #6ea8ff;
+        // Title bar.
+        if !root.fullscreen: HorizontalLayout {
+            y: 0;
+            height: root.bar-h;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 10px;
+            Text {
+                horizontal-stretch: 0;
+                text: root.device-label;
                 font-size: 13px;
-                font-family: "Consolas";
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
             }
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.stats-expanded = !root.stats-expanded;
+            Rectangle { horizontal-stretch: 1; }
+            if root.secure-label != "": HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+                Icon { d: Icons.lock; color: Theme.success; width: 14px; height: 14px; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: root.secure-label;
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.success;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // The remote screen.
+        Rectangle {
+            y: root.bar-h;
+            height: parent.height - root.bar-h;
+            background: Theme.remote-backdrop;
+            border-width: root.fullscreen ? 0px : 1px;
+            border-color: Theme.stroke-1;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.frame;
+                image-fit: contain;
+            }
+
+            // Covers the whole area to catch the mouse (the toolbar and chip
+            // sit on top of it, so clicks on them stay local).
+            area := TouchArea {
+                width: 100%;
+                height: 100%;
+                moved => {
+                    root.mouse-moved(root.frac-x, root.frac-y);
+                    if (self.mouse-y < 90px) {
+                        root.toolbar-shown = true;
+                    }
+                }
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.up) {
+                        root.mouse-button(
+                            root.frac-x,
+                            root.frac-y,
+                            event.button == PointerEventButton.left ? 0
+                                : event.button == PointerEventButton.right ? 1 : 2,
+                            event.kind == PointerEventKind.down);
+                    }
+                    // Keep keyboard focus on the window after a click.
                     keys.focus();
+                }
+                scroll-event(event) => {
+                    // One notch is roughly 120 logical pixels on Windows; keep the sign.
+                    root.mouse-wheel(
+                        event.delta-x > 0px ? 1 : event.delta-x < 0px ? -1 : 0,
+                        event.delta-y > 0px ? 1 : event.delta-y < 0px ? -1 : 0);
+                    accept
+                }
+            }
+
+            // Why the session ended, over the (last) picture.
+            if root.ended != "": Rectangle {
+                background: #0B0D12B0;
+                TouchArea { }  // nothing reaches the host any more
+                Glass {
+                    width: min(parent.width - 64px, 520px);
+                    height: ended-box.preferred-height;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 28px;
+                    ended-box := VerticalLayout {
+                        padding: 28px;
+                        spacing: 20px;
+                        Text {
+                            text: root.ended;
+                            font-size: 15px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            PillButton {
+                                text: "Close";
+                                kind: "quiet";
+                                clicked => { root.disconnect(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The floating toolbar.
+            Glass {
+                visible: root.toolbar-shown && root.ended == "";
+                y: 16px;
+                height: 56px;
+                width: tools.preferred-width;
+                x: (parent.width - self.width) / 2;
+                border-radius: 28px;
+                accessible-role: groupbox;
+                accessible-label: "Session";
+                toolbar-touch := TouchArea { }
+                tools := HorizontalLayout {
+                    padding: 6px;
+                    spacing: 4px;
+                    PillButton {
+                        text: root.fullscreen ? "Leave full screen" : "Full screen";
+                        icon: Icons.fullscreen;
+                        kind: root.fullscreen ? "tonal" : "ghost";
+                        font-size: 13px;
+                        clicked => { root.toggle-fullscreen(); keys.focus(); }
+                    }
+                    PillButton {
+                        text: "Disconnect";
+                        icon: Icons.close;
+                        kind: "danger";
+                        font-size: 13px;
+                        clicked => { root.disconnect(); }
+                    }
+                }
+            }
+            Timer {
+                interval: 3s;
+                running: root.toolbar-shown && !toolbar-touch.has-hover;
+                triggered => { root.toolbar-shown = false; }
+            }
+
+            // The status chip, bottom left. Clicking it shows more detail;
+            // those clicks are not sent to the host.
+            Glass {
+                x: 16px;
+                y: parent.height - self.height - 16px;
+                width: label.preferred-width + 28px;
+                height: label.preferred-height + 16px;
+                border-radius: 18px;
+                drop-shadow-blur: 0px;
+                label := Text {
+                    x: 14px;
+                    y: 8px;
+                    text: root.stats-expanded && root.stats-detail != "" ? root.stats-detail : root.stats;
+                    color: Theme.text;
+                    font-size: 12px;
+                    font-weight: 500;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.stats-expanded = !root.stats-expanded;
+                        keys.focus();
+                    }
                 }
             }
         }

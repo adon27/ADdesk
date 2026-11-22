@@ -1,0 +1,51 @@
+// The being-controlled bar ("Being controlled" mockup): while someone controls
+// this device, an always-on-top bar names them and offers Disconnect.
+
+import { Theme, Icons, Icon, PillButton } from "theme.slint";
+
+export component ControlledBar inherits Window {
+    title: "ADdesk: this device is being controlled";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    width: max(row.preferred-width + 4px, 360px);
+    height: 60px;
+
+    in property <string> who: "Someone";
+    in property <string> elapsed: "0:00";
+    callback disconnect();
+
+    Rectangle {
+        border-radius: 30px;
+        background: #0E1118D1;
+        border-width: 1px;
+        border-color: Theme.glass-stroke;
+        accessible-role: groupbox;
+        accessible-label: root.who + " is controlling this device";
+        row := HorizontalLayout {
+            padding: 6px;
+            padding-left: 18px;
+            spacing: 12px;
+            Icon { d: Icons.eye; color: Theme.warning; y: (parent.height - self.height) / 2; }
+            Text {
+                text: root.who + " is controlling this device";
+                color: Theme.warning;
+                font-size: 13px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.elapsed;
+                color: Theme.text-secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            PillButton {
+                text: "Disconnect";
+                kind: "danger";
+                font-size: 13px;
+                clicked => { root.disconnect(); }
+            }
+        }
+    }
+}

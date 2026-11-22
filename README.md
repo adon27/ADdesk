@@ -2,7 +2,7 @@
 
 Remote desktop for Windows, Linux and Android. Rust core, Cloudflare Workers for signaling.
 
-Status: Windows host and viewer connect by ADdesk ID over the internet (phases 1-4: WebRTC, password check, device identity, accounts). Linux: viewer only, as an AppImage (`docs/linux.md`). Progress: `docs/progress.md`.
+Status: Windows host and viewer connect by ADdesk ID over the internet (phases 1-4: WebRTC, password check, device identity, accounts). Linux (X11): host and viewer, as an AppImage (`docs/linux.md`). Started without arguments it opens the app (Home, Session; `docs/ui-tasks.md`). Progress: `docs/progress.md`.
 
 - Design: [docs/architecture-and-build-plan.md](docs/architecture-and-build-plan.md)
 - Current work: [docs/phase-1-tasks.md](docs/phase-1-tasks.md)

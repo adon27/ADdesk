@@ -1,0 +1,356 @@
+// Home (docs/design-direction.md, "Home" mockup): this device's ID and
+// one-time password, connecting to another device, and recent devices.
+
+import { Theme, Icons, Icon, PillButton, IconButton, Card, Field, Dot } from "theme.slint";
+
+export struct RecentDevice {
+    id: string,     // grouped, "731 204 558"
+    note: string,   // "Verified" or "Known"
+    verified: bool,
+}
+
+export component HomeWindow inherits Window {
+    title: "ADdesk";
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 880px;
+    min-height: 620px;
+    background: Theme.window;
+    default-font-size: 14px;
+
+    // This device (from the host running in the background).
+    in property <string> my-id: "";
+    in property <string> password: "";
+    // "ok" (green), "busy" (amber) or "off" (muted), with a line saying why.
+    in property <string> host-state: "busy";
+    in property <string> host-status: "Starting…";
+    in property <[RecentDevice]> recent: [];
+    // Shown under the Connect field (a bad ID, for example).
+    in property <string> connect-error: "";
+
+    // The password prompt for an outgoing connection.
+    in-out property <bool> prompt-open: false;
+    in-out property <string> prompt-id: "";
+    in property <string> prompt-error: "";
+
+    callback connect(string);           // the typed ID; Rust checks it
+    callback password-entered(string, string); // id, password
+    callback new-password();
+    callback copy-id();
+
+    property <color> state-color: root.host-state == "ok" ? Theme.success : root.host-state == "busy" ? Theme.warning : Theme.text-muted;
+
+    HorizontalLayout {
+        // Sidebar.
+        VerticalLayout {
+            width: 220px;
+            padding: 24px;
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 8px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-bottom: 20px;
+                spacing: 10px;
+                Rectangle {
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 10px;
+                    background: Theme.accent;
+                    drop-shadow-blur: 20px;
+                    drop-shadow-offset-y: 6px;
+                    drop-shadow-color: #1F6BFF73;
+                    Icon { d: Icons.monitor; color: #FFFFFF; }
+                }
+                Text {
+                    text: "ADdesk";
+                    font-size: 18px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+            // The one page there is so far (Devices and Settings come later).
+            Rectangle {
+                height: 44px;
+                border-radius: 22px;
+                background: Theme.accent-container;
+                accessible-role: tab;
+                accessible-label: "Connect";
+                HorizontalLayout {
+                    padding-left: 16px;
+                    spacing: 12px;
+                    Icon { d: Icons.arrow-right; color: Theme.on-accent-container; y: (parent.height - self.height) / 2; }
+                    Text { text: "Connect"; color: Theme.on-accent-container; font-weight: 600; vertical-alignment: center; }
+                }
+            }
+            Rectangle { }  // pushes the status down
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+                Dot { tint: root.state-color; y: (parent.height - self.height) / 2; }
+                Text {
+                    text: root.host-state == "ok" ? "Ready to connect" : root.host-state == "busy" ? "Getting ready" : "Not shared";
+                    color: root.state-color;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Main surface.
+        Rectangle {
+            Rectangle {
+                x: 0;
+                y: 16px;
+                width: parent.width - 16px;
+                height: parent.height - 32px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.stroke-1;
+                border-radius: 20px;
+
+                VerticalLayout {
+                    padding: 40px;
+                    spacing: 32px;
+                    alignment: start;
+                    Text {
+                        text: "Connect";
+                        font-size: Theme.page-heading;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 20px;
+                        // This device.
+                        Card {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 20px;
+                                Text { text: "This device"; font-size: Theme.card-heading; font-weight: 600; color: Theme.text; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: "Your ID"; font-size: Theme.label; color: Theme.text-muted; }
+                                        Text {
+                                            text: root.my-id == "" ? "—" : root.my-id;
+                                            font-size: Theme.device-id;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            accessible-role: text;
+                                        }
+                                    }
+                                    Rectangle { }
+                                    IconButton {
+                                        icon: Icons.copy;
+                                        label: "Copy your ID";
+                                        y: (parent.height - self.height) / 2;
+                                        clicked => { root.copy-id(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: "One-time password"; font-size: Theme.label; color: Theme.text-muted; }
+                                        Text {
+                                            text: root.password == "" ? "—" : root.password;
+                                            font-size: 22px;
+                                            font-weight: 600;
+                                            letter-spacing: 1.5px;
+                                            color: Theme.accent-text;
+                                        }
+                                    }
+                                    Rectangle { }
+                                    IconButton {
+                                        icon: Icons.refresh;
+                                        label: "New one-time password";
+                                        y: (parent.height - self.height) / 2;
+                                        clicked => { root.new-password(); }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Theme.stroke-2; }
+                                Text {
+                                    text: root.host-status;
+                                    font-size: Theme.label;
+                                    color: root.host-state == "off" ? Theme.warning : Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Control another device.
+                        Card {
+                            horizontal-stretch: 1.3;
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 16px;
+                                alignment: start;
+                                Text { text: "Control another device"; font-size: Theme.card-heading; font-weight: 600; color: Theme.text; }
+                                Text { text: "Remote ID"; font-size: Theme.label; color: Theme.text-muted; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    remote := Field {
+                                        placeholder: "123 456 789";
+                                        label: "Remote ID";
+                                        accepted => { root.connect(self.text); }
+                                    }
+                                    PillButton {
+                                        text: "Connect";
+                                        icon: Icons.arrow-right;
+                                        icon-after: true;
+                                        kind: "primary";
+                                        pill-height: 48px;
+                                        font-size: 15px;
+                                        clicked => { root.connect(remote.text); }
+                                    }
+                                }
+                                if root.connect-error != "": Text {
+                                    text: root.connect-error;
+                                    font-size: Theme.label;
+                                    color: Theme.warning;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "Ask the other person for the ID and one-time password shown in their ADdesk.";
+                                    font-size: Theme.label;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    // Recent: devices whose key this one remembers.
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Recent";
+                            font-size: Theme.card-heading;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+                        if root.recent.length == 0: Text {
+                            text: "Devices you connect to appear here.";
+                            font-size: Theme.label;
+                            color: Theme.text-muted;
+                        }
+                        for d in root.recent: Rectangle {
+                            height: 60px;
+                            border-radius: 14px;
+                            background: row-touch.has-hover ? Theme.raised : transparent;
+                            accessible-role: button;
+                            accessible-label: "Connect to " + d.id;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 14px;
+                                Rectangle {
+                                    width: 40px;
+                                    height: 40px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 12px;
+                                    background: Theme.accent-container;
+                                    Icon { d: Icons.monitor; color: Theme.on-accent-container; }
+                                }
+                                Text { text: d.id; font-size: Theme.body; font-weight: 500; color: Theme.text; vertical-alignment: center; }
+                                Rectangle { }
+                                Text {
+                                    text: d.note;
+                                    font-size: Theme.label;
+                                    color: d.verified ? Theme.success : Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            row-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    remote.text = d.id;
+                                    root.connect(d.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The password prompt, over a dimmed Home.
+    if root.prompt-open: Rectangle {
+        background: #000000A0;
+        TouchArea { }  // swallow clicks behind the dialog
+        dialog := Rectangle {
+            width: 420px;
+            height: inner.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.stroke-2;
+            border-radius: 28px;
+            drop-shadow-blur: 64px;
+            drop-shadow-offset-y: 24px;
+            drop-shadow-color: #0000008C;
+            accessible-role: groupbox;
+            accessible-label: "Connection password";
+            inner := VerticalLayout {
+                padding: 28px;
+                spacing: 18px;
+                HorizontalLayout {
+                    spacing: 14px;
+                    Rectangle {
+                        width: 48px;
+                        height: 48px;
+                        border-radius: 16px;
+                        background: Theme.accent-container;
+                        Icon { d: Icons.lock; color: Theme.on-accent-container; width: 22px; height: 22px; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Enter the password"; font-size: 20px; font-weight: 600; color: Theme.text; }
+                        Text { text: root.prompt-id; font-size: 13px; color: Theme.text-muted; }
+                    }
+                }
+                Text {
+                    text: "Type the one-time password shown on the other device. It is checked by the two devices only; the ADdesk server never sees it.";
+                    font-size: Theme.body;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+                pw := Field {
+                    placeholder: "Password";
+                    label: "Password";
+                    password: true;
+                    font-size: 16px;
+                    field-height: 44px;
+                    accepted => { root.password-entered(root.prompt-id, self.text); self.text = ""; }
+                    init => { self.focus-field(); }
+                }
+                if root.prompt-error != "": Text {
+                    text: root.prompt-error;
+                    font-size: Theme.label;
+                    color: Theme.warning;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+                    PillButton {
+                        text: "Cancel";
+                        kind: "quiet";
+                        clicked => { root.prompt-open = false; }
+                    }
+                    PillButton {
+                        text: "Connect";
+                        kind: "primary";
+                        clicked => { root.password-entered(root.prompt-id, pw.text); pw.text = ""; }
+                    }
+                }
+            }
+        }
+    }
+}

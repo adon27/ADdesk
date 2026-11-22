@@ -10,7 +10,7 @@ Status: Linux works as **viewer and host** (X11) and ships as an AppImage. The W
 | `view <ID or IP>` | yes | The full viewer: window, mouse and keyboard to the host, stats overlay, ICE restart on network change, password check, host identity and known keys. |
 | `view-snapshot <ID or IP> [path]` | yes | Saves the first decoded frame to a PNG; useful for checks without a screen. |
 | `account …`, `peers …`, `info` | yes | Same as on Windows. |
-| no arguments | asks for an ID | A double-clicked AppImage opens a terminal and asks which device to view. |
+| no arguments | the app | Opens ADdesk (Home: your ID and password, connect to another device). Without any display it asks on the console which device to view. |
 | `view-snapshot … --type TEXT` | yes | Types TEXT and Enter on the host, then saves the picture: a headless input check. |
 | `host`, `host-lan` | yes, on X11 | Shares the X11 screen (all monitors as one picture) and takes mouse and keyboard through XTEST. It needs `DISPLAY` and an X11 session; in a Wayland session it says so and stops (Wayland is phase 14). Phase 5, see `phase-5-tasks.md`. |
 | `loopback`, `snapshot`, `probe-host`, `latency-probe`, `inject-selftest` | not yet | Windows-only test tools. |

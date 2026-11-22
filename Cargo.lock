@@ -184,12 +184,14 @@ dependencies = [
  "addesk-codec",
  "addesk-core",
  "addesk-input",
+ "arboard",
  "image",
  "rpassword",
  "slint",
  "slint-build",
  "tokio",
  "tracing-subscriber",
+ "windows 0.58.0",
 ]
 
 [[package]]

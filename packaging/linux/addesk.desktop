@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=ADdesk
-GenericName=Remote desktop viewer
-Comment=View and control another computer by its ADdesk ID
+GenericName=Remote desktop
+Comment=Control another computer by its ADdesk ID, or let someone control this one
 Exec=addesk-desktop
 Icon=addesk
-Terminal=true
+Terminal=false
 Categories=Network;RemoteAccess;
