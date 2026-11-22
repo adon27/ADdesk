@@ -1134,6 +1134,17 @@ pub async fn run_viewer(
                                 if peer_verified && confirm_sent && viewer_pake.is_none() {
                                     authed = true;
                                     tracing::info!("viewer: password accepted");
+                                    // A safeguard: video (RTP) and this message
+                                    // (SCTP) travel separately, so a key frame can
+                                    // arrive before this and be dropped above; on a
+                                    // still screen nothing would replace it. Ask for
+                                    // a fresh one. (Added after sessions on
+                                    // 2026-11-22 showed no picture; that failure was
+                                    // not reproduced with or without this, so its
+                                    // cause is not confirmed.)
+                                    if let Some(cid) = control_cid {
+                                        send_control(&mut rtc, cid, &ControlMessage::RequestKeyFrame);
+                                    }
                                 } else {
                                     if let Some(cid) = control_cid {
                                         send_control(&mut rtc, cid, &ControlMessage::Bye);
