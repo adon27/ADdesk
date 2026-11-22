@@ -21,6 +21,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 rpassword = "7"
 # UI 1: copying the device ID.
 arboard = { version = "3", default-features = false }
+# UI 2: the app's settings file.
+serde_json = "1"
 
 # UI 1: hiding the console window when the app starts by double-click.
 [target.'cfg(windows)'.dependencies]

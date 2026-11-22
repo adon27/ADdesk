@@ -218,3 +218,36 @@ export component Dot inherits Rectangle {
     border-radius: 4px;
     background: root.tint;
 }
+
+// An on/off switch (Material 3 shape). `label` names it for screen readers.
+export component Switch inherits Rectangle {
+    in-out property <bool> on: false;
+    in property <string> label;
+    callback toggled(bool);
+    width: 52px;
+    height: 32px;
+    border-radius: 16px;
+    background: root.on ? Theme.accent : Theme.stroke-1;
+    border-width: root.on ? 0px : 2px;
+    border-color: #8A92A6;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checked: root.on;
+    accessible-action-default => { root.on = !root.on; root.toggled(root.on); }
+    Rectangle {
+        width: root.on ? 24px : 16px;
+        height: self.width;
+        border-radius: self.width / 2;
+        x: root.on ? parent.width - self.width - 4px : 8px;
+        y: (parent.height - self.height) / 2;
+        background: root.on ? #FFFFFF : #8A92A6;
+        animate x, width { duration: 120ms; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.on = !root.on;
+            root.toggled(root.on);
+        }
+    }
+}

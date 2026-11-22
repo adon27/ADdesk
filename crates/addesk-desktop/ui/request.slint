@@ -1,0 +1,111 @@
+// The incoming request ("Being controlled" mockup, the dialog): someone gave
+// the right password; the person at this device accepts or declines. No
+// answer within the time shown counts as no.
+
+import { Theme, Icons, Icon, PillButton } from "theme.slint";
+
+export component RequestDialog inherits Window {
+    title: "ADdesk: allow remote control?";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    width: 452px;
+    height: card.preferred-height + 32px;
+
+    in property <string> who: "A device";
+    // "First connection from this device", "Known device", "Verified device".
+    in property <string> known: "";
+    in property <bool> verified: false;
+    in property <string> safety-number: "";
+    in property <int> seconds-left: 30;
+    callback accept();
+    callback decline();
+
+    card := Rectangle {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: self.preferred-height;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.stroke-2;
+        border-radius: 28px;
+        accessible-role: groupbox;
+        accessible-label: "Allow remote control?";
+        VerticalLayout {
+            padding: 28px;
+            spacing: 18px;
+            HorizontalLayout {
+                spacing: 14px;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 16px;
+                    background: Theme.accent-container;
+                    Icon { d: Icons.monitor; color: Theme.on-accent-container; width: 22px; height: 22px; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text { text: "Allow remote control?"; font-size: 20px; font-weight: 600; color: Theme.text; }
+                    Text { text: root.who; font-size: 13px; color: Theme.text-muted; }
+                }
+            }
+            Text {
+                text: "They'll see your screen and can use your mouse and keyboard. You can disconnect at any time.";
+                font-size: Theme.body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            if root.known != "": VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: root.known;
+                    font-size: Theme.label;
+                    font-weight: 600;
+                    color: root.verified ? Theme.success : Theme.text-secondary;
+                }
+                if root.safety-number != "": Text {
+                    text: "Safety number " + root.safety-number;
+                    font-size: Theme.label;
+                    color: Theme.text-muted;
+                }
+            }
+            Rectangle {
+                background: Theme.warning-fill;
+                border-width: 1px;
+                border-color: Theme.warning-stroke;
+                border-radius: 14px;
+                height: warn.preferred-height + 24px;
+                warn := Text {
+                    x: 14px;
+                    y: 12px;
+                    width: parent.width - 28px;
+                    text: "Only accept if you know who is asking. ADdesk staff will never ask to connect.";
+                    font-size: 13px;
+                    color: Theme.warning;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 10px;
+                PillButton {
+                    text: "Decline";
+                    kind: "quiet";
+                    clicked => { root.decline(); }
+                }
+                PillButton {
+                    text: "Accept";
+                    kind: "primary";
+                    clicked => { root.accept(); }
+                }
+            }
+            Text {
+                text: "Declines automatically in " + root.seconds-left + (root.seconds-left == 1 ? " second" : " seconds");
+                font-size: Theme.label;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}

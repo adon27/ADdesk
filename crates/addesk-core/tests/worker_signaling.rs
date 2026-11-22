@@ -103,6 +103,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
             // The key the server knows for this ID: the viewer is told it and checks it.
             identity: host_identity.clone(),
             peer_check: addesk_core::auth::accept_any_peer(),
+            approval: None,
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -209,6 +210,7 @@ async fn a_relay_only_session_through_the_workers_turn() {
             // The key the server knows for this ID: the viewer is told it and checks it.
             identity: host_identity.clone(),
             peer_check: addesk_core::auth::accept_any_peer(),
+            approval: None,
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();

@@ -1,7 +1,7 @@
 // Home (docs/design-direction.md, "Home" mockup): this device's ID and
 // one-time password, connecting to another device, and recent devices.
 
-import { Theme, Icons, Icon, PillButton, IconButton, Card, Field, Dot } from "theme.slint";
+import { Theme, Icons, Icon, PillButton, IconButton, Card, Field, Dot, Switch } from "theme.slint";
 
 export struct RecentDevice {
     id: string,     // grouped, "731 204 558"
@@ -25,6 +25,10 @@ export component HomeWindow inherits Window {
     in property <string> host-state: "busy";
     in property <string> host-status: "Starting…";
     in property <[RecentDevice]> recent: [];
+    // Unattended access: on, the password alone lets someone in; off, the
+    // person here must also accept.
+    in-out property <bool> unattended: false;
+    callback unattended-changed(bool);
     // Shown under the Connect field (a bad ID, for example).
     in property <string> connect-error: "";
 
@@ -173,6 +177,26 @@ export component HomeWindow inherits Window {
                                     }
                                 }
                                 Rectangle { height: 1px; background: Theme.stroke-2; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text { text: "Unattended access"; font-size: Theme.body; font-weight: 500; color: Theme.text; }
+                                        Text {
+                                            text: root.unattended ? "On. The password alone lets someone in." : "Off. Connections need someone to accept.";
+                                            font-size: Theme.label;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    Rectangle { }
+                                    Switch {
+                                        label: "Unattended access";
+                                        on <=> root.unattended;
+                                        y: (parent.height - self.height) / 2;
+                                        toggled(on) => { root.unattended-changed(on); }
+                                    }
+                                }
                                 Text {
                                     text: root.host-status;
                                     font-size: Theme.label;

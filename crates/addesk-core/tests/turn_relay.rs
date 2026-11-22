@@ -170,6 +170,7 @@ async fn a_session_works_with_only_relayed_candidates() {
             auth: HostAuth::new("k7m2p9xq"),
             identity: std::sync::Arc::new(addesk_core::identity::DeviceIdentity::ephemeral().unwrap()),
             peer_check: addesk_core::auth::accept_any_peer(),
+            approval: None,
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();

@@ -84,7 +84,24 @@ pub struct HostHandles {
     /// The app's say on the viewer once its proof checks out (show the
     /// safety number, compare with remembered keys).
     pub peer_check: PeerCheck,
+    /// UI 2: ask the person at the host before a viewer that gave the right
+    /// password may start (`None`: the password alone is enough).
+    pub approval: Option<Approval>,
 }
+
+/// Asks the person at the host whether to let a viewer in. The answer comes
+/// on the returned channel; a dropped sender counts as no.
+pub type ApprovalAsk = std::sync::Arc<dyn Fn() -> tokio::sync::oneshot::Receiver<bool> + Send + Sync>;
+
+/// The question to the person at the host, and how long they have to answer.
+#[derive(Clone)]
+pub struct Approval {
+    pub ask: ApprovalAsk,
+    pub timeout: std::time::Duration,
+}
+
+/// The time the person at the host has to answer (the dialog counts down).
+pub const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where the bandwidth estimate starts, before any feedback has arrived. Media
 /// is paced at about 1.1x the estimate, so too low a start makes the first key
@@ -153,6 +170,8 @@ pub enum TransportError {
     ConnectionLost,
     /// The other end's identity proof failed or was refused (phase 4).
     Identity(String),
+    /// The person at the host said no, or did not answer in time (UI 2).
+    Declined,
 }
 
 impl std::fmt::Display for TransportError {
@@ -176,6 +195,7 @@ impl std::fmt::Display for TransportError {
             ),
             TransportError::AuthFailed => write!(f, "the viewer did not pass the password check"),
             TransportError::Identity(why) => write!(f, "{why}"),
+            TransportError::Declined => write!(f, "the person at the other device did not accept the connection"),
             TransportError::ConnectionLost => {
                 write!(f, "the connection dropped and did not come back within {} s", RECONNECT_GRACE.as_secs())
             }
@@ -411,6 +431,22 @@ unsafe extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
 }
 
+/// `PROCESS_POWER_THROTTLING_STATE` (processthreadsapi.h).
+#[cfg(windows)]
+#[repr(C)]
+struct PowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn SetProcessInformation(process: isize, class: i32, info: *const std::ffi::c_void, size: u32) -> i32;
+}
+
 /// Asks Windows for 1 ms timer resolution for this process.
 ///
 /// By default Windows wakes sleeping threads on a 15.6 ms tick: every short
@@ -421,9 +457,38 @@ unsafe extern "system" {
 /// resolution the same sleeps take 2-6 ms. Real-time media apps do this (Chrome
 /// does during playback); since Windows 10 2004 it affects only this process and
 /// ends with it.
+///
+/// Windows 11 may ignore that request while a process that owns windows has
+/// them all hidden or minimized, and may slow such a process down (EcoQoS).
+/// The app owns windows (Home) and still has to pace a session while they are
+/// out of sight, so this process also opts out of both. (A precaution: while
+/// chasing a missing picture on 2026-11-23 this was suspected, but the cause
+/// turned out to be elsewhere; 1 ms sleeps measured 1.5-2.8 ms in the app.)
 pub fn use_1ms_timers() {
     #[cfg(windows)]
     {
+        const CURRENT_VERSION: u32 = 1;
+        const EXECUTION_SPEED: u32 = 0x1;
+        const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+        const PROCESS_POWER_THROTTLING: i32 = 4; // PROCESS_INFORMATION_CLASS
+        // Control these two; state 0 = never throttle, always honour.
+        let state = PowerThrottlingState {
+            version: CURRENT_VERSION,
+            control_mask: EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
+            state_mask: 0,
+        };
+        // SAFETY: a documented call on this process with a correctly sized struct.
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                &state as *const PowerThrottlingState as *const std::ffi::c_void,
+                std::mem::size_of::<PowerThrottlingState>() as u32,
+            )
+        };
+        if ok == 0 {
+            tracing::warn!("could not opt out of power throttling; pacing may be coarse while hidden");
+        }
         // SAFETY: timeBeginPeriod takes a plain integer and has no preconditions.
         let rc = unsafe { timeBeginPeriod(1) };
         if rc != 0 {
@@ -543,6 +608,47 @@ pub async fn run_host_session(
     let mut last_rx = Instant::now();
     // After the password check: send nothing until a key frame.
     let mut awaiting_keyframe = false;
+    // UI 2: the open question to the person at the host (the answer, and
+    // when no answer counts as no), and whether they said no.
+    let mut approval: Option<(tokio::sync::oneshot::Receiver<bool>, Instant)> = None;
+    let mut declined = false;
+
+    // The session starts: tell the viewer, and send from a fresh key frame.
+    macro_rules! start_session {
+        () => {{
+            authed = true;
+            tracing::info!("host: password check passed; session starting");
+            send_control(&mut rtc, control_cid, &ControlMessage::AuthOk);
+            send_control(
+                &mut rtc,
+                control_cid,
+                &ControlMessage::ScreenInfo {
+                    width: screen_size.0,
+                    height: screen_size.1,
+                },
+            );
+            // Frames queued before anyone was watching are
+            // stale (and may predate the screen as it is
+            // now): drop them and ask the capture side for
+            // a key frame of the current picture.
+            while handles.video_rx.try_recv().is_ok() {}
+            let _ = handles.force_keyframe_tx.send(());
+            // A frame already being encoded can still
+            // arrive first; it depends on frames this
+            // viewer never got. Send from the key frame on.
+            awaiting_keyframe = true;
+        }};
+    }
+    // The person at the host said no (or nothing in time).
+    macro_rules! decline {
+        () => {{
+            tracing::info!("host: the viewer was not accepted");
+            approval = None;
+            declined = true;
+            send_control(&mut rtc, control_cid, &ControlMessage::Declined);
+            closing = Some(Instant::now() + LINGER);
+        }};
+    }
 
     loop {
         pump_gatherer(&udp, &mut gatherer, &mut rtc, &signal, &mut end_sent, false).await;
@@ -664,27 +770,17 @@ pub async fn run_host_session(
                                         attempt.resolved = true;
                                         handles.auth.clear_attempts(&viewer_key);
                                         handles.auth.report(AuthEvent::Accepted);
-                                        authed = true;
-                                        tracing::info!("host: password check passed; session starting");
-                                        send_control(&mut rtc, control_cid, &ControlMessage::AuthOk);
-                                        send_control(
-                                            &mut rtc,
-                                            control_cid,
-                                            &ControlMessage::ScreenInfo {
-                                                width: screen_size.0,
-                                                height: screen_size.1,
-                                            },
-                                        );
-                                        // Frames queued before anyone was watching are
-                                        // stale (and may predate the screen as it is
-                                        // now): drop them and ask the capture side for
-                                        // a key frame of the current picture.
-                                        while handles.video_rx.try_recv().is_ok() {}
-                                        let _ = handles.force_keyframe_tx.send(());
-                                        // A frame already being encoded can still
-                                        // arrive first; it depends on frames this
-                                        // viewer never got. Send from the key frame on.
-                                        awaiting_keyframe = true;
+                                        match &handles.approval {
+                                            // The password alone is enough.
+                                            None => start_session!(),
+                                            // Ask the person at the host first.
+                                            Some(a) => {
+                                                tracing::info!("host: password right; asking the person at the host");
+                                                let timeout_s = a.timeout.as_secs().min(u16::MAX as u64) as u16;
+                                                send_control(&mut rtc, control_cid, &ControlMessage::AwaitingApproval { timeout_s });
+                                                approval = Some(((a.ask)(), Instant::now() + a.timeout));
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         tracing::info!("host: password check failed: {e}");
@@ -768,12 +864,22 @@ pub async fn run_host_session(
             if let Some(why) = identity_error.take() {
                 return Err(TransportError::Identity(why));
             }
+            if declined {
+                return Err(TransportError::Declined);
+            }
             return if authed { Ok(()) } else { Err(TransportError::AuthFailed) };
         }
-        let auth_deadline = connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT);
+        // While the person at the host is asked, their time limit applies
+        // instead of the password check's.
+        let auth_deadline = connected_at.filter(|_| !authed && approval.is_none() && !declined).map(|t| t + AUTH_TIMEOUT);
         if auth_deadline.is_some_and(|t| now >= t) {
             tracing::info!("host: no password check within {AUTH_TIMEOUT:?}");
             return Err(TransportError::AuthFailed);
+        }
+        let approval_deadline = approval.as_ref().map(|(_, t)| *t);
+        if approval_deadline.is_some_and(|t| now >= t) && closing.is_none() {
+            decline!();
+            continue;
         }
         // Silence: the same as ICE saying disconnected, only sooner.
         let silent_at = (authed && disconnected_since.is_none()).then_some(last_rx + SILENCE);
@@ -794,8 +900,15 @@ pub async fn run_host_session(
         // Also wake for the connect and auth deadlines, the linger, the
         // silence check, the reconnect grace and the gatherer.
         let mut wake = timeout;
-        let deadlines =
-            [(!connected).then_some(deadline), auth_deadline, closing, gatherer.next_timeout(now), give_up, silent_at];
+        let deadlines = [
+            (!connected).then_some(deadline),
+            auth_deadline,
+            approval_deadline,
+            closing,
+            gatherer.next_timeout(now),
+            give_up,
+            silent_at,
+        ];
         for t in deadlines.into_iter().flatten() {
             wake = wake.min(t);
         }
@@ -805,6 +918,21 @@ pub async fn run_host_session(
                 let now = Instant::now();
                 gatherer.handle_timeout(now);
                 rtc.handle_input(Input::Timeout(now))?;
+            }
+            // The answer of the person at the host.
+            answer = async { (&mut approval.as_mut().expect("checked").0).await }, if approval.is_some() && closing.is_none() => {
+                if answer == Ok(true) {
+                    approval = None;
+                    tracing::info!("host: the person at the host accepted");
+                    // While the question was open no video flowed, and the
+                    // estimate drifted down on probes alone (to ~0.1 Mbps):
+                    // the first key frame then took ~10 s to pace out. Start
+                    // it again from where a fresh session starts.
+                    rtc.bwe().reset(Bitrate::bps(initial as u64));
+                    start_session!();
+                } else {
+                    decline!();
+                }
             }
             msg = signal.rx.recv(), if signal_open => match msg {
                 None => {
@@ -986,6 +1114,8 @@ pub async fn run_viewer(
     let mut peer_verified = false;
     // This viewer sent its PakeConfirm: only then can a real AuthOk come.
     let mut confirm_sent = false;
+    // UI 2: the host is asking its user; wait for the answer until then.
+    let mut approval_until: Option<Instant> = None;
     // From the password check until the first key frame arrives: when to ask
     // for one again. A still screen sends a single key frame and then nothing,
     // so if that one is lost the picture would never come.
@@ -1173,6 +1303,17 @@ pub async fn run_viewer(
                                     TransportError::WrongPassword
                                 });
                             }
+                            // The password was right; the person at the host is being
+                            // asked. Wait (a little longer than they have) and say so.
+                            ControlMessage::AwaitingApproval { timeout_s } if !authed && confirm_sent => {
+                                tracing::info!("viewer: waiting for the person at the host to accept");
+                                approval_until = Some(Instant::now() + std::time::Duration::from_secs(timeout_s as u64 + 10));
+                                let _ = handles.control_tx.send(ControlMessage::AwaitingApproval { timeout_s });
+                            }
+                            ControlMessage::Declined if !authed => {
+                                tracing::info!("viewer: the person at the host did not accept");
+                                return Err(TransportError::Declined);
+                            }
                             // Nothing from the host reaches the app before the check.
                             _ if !authed => {}
                             // The host ended the session (its user pressed
@@ -1226,7 +1367,10 @@ pub async fn run_viewer(
                 return Err(closing.take().unwrap().1);
             }
         }
-        let auth_deadline = connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT);
+        let auth_deadline = match approval_until {
+            Some(t) if !authed => Some(t),
+            _ => connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT),
+        };
         if closing.is_none() && auth_deadline.is_some_and(|t| now >= t) {
             return Err(TransportError::AuthFailed);
         }
@@ -1563,6 +1707,7 @@ mod tests {
                 auth,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                approval: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1624,6 +1769,136 @@ mod tests {
         out
     }
 
+    /// What an approval session did: both results, the videos and control
+    /// messages the viewer got, and how often the host's user was asked.
+    struct ApprovalOutcome {
+        host: Result<(), TransportError>,
+        viewer: Result<(), TransportError>,
+        videos: usize,
+        controls: Vec<ControlMessage>,
+        asked: usize,
+    }
+
+    /// A session whose host asks its user (`answer`: `Some(yes)` after 300 ms,
+    /// or `None` for never) before starting, with `timeout` to decide.
+    async fn approval_session(answer: Option<bool>, timeout: Duration, run_for: Duration) -> ApprovalOutcome {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (host_link, viewer_link) = SignalLink::pair();
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (fk_tx, mut fk_rx) = mpsc::unbounded_channel::<()>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let ask: ApprovalAsk = std::sync::Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                match answer {
+                    Some(yes) => {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = tx.send(yes);
+                    }
+                    // Never answers (and never drops the sender).
+                    None => {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                        drop(tx);
+                    }
+                }
+            });
+            rx
+        });
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (320, 240),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: fk_tx,
+                input_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                control_in_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                max_bitrate_bps: 4_000_000,
+                auth: HostAuth::new("correct-horse"),
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+                approval: Some(Approval { ask, timeout }),
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctx, mut crx) = mpsc::unbounded_channel::<ControlMessage>();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: ctx,
+                input_rx: mpsc::unbounded_channel().1,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: "correct-horse".into(),
+                network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+            },
+        ));
+        // The screen: frames all the time, key frames when asked.
+        let feeder = tokio::spawn(async move {
+            let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+            let f = solid_frame(320, 240);
+            loop {
+                let key = fk_rx.try_recv().is_ok();
+                if video_tx.send(enc.encode(&f, key).unwrap().data).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        // Run until both end, or `run_for` passes (then stop them).
+        let both = async { (host.await.unwrap(), viewer.await.unwrap()) };
+        let (host, viewer) = match tokio::time::timeout(run_for, both).await {
+            Ok(r) => r,
+            Err(_) => (Ok(()), Ok(())),
+        };
+        feeder.abort();
+        let mut out = ApprovalOutcome { host, viewer, videos: 0, controls: Vec::new(), asked: asked.load(std::sync::atomic::Ordering::SeqCst) };
+        while vrx.try_recv().is_ok() {
+            out.videos += 1;
+        }
+        while let Ok(m) = crx.try_recv() {
+            out.controls.push(m);
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accepted_viewer_gets_the_picture_only_after_the_yes() {
+        let out = approval_session(Some(true), Duration::from_secs(30), Duration::from_secs(6)).await;
+        assert_eq!(out.asked, 1, "the host's user is asked once");
+        assert!(matches!(out.controls.first(), Some(ControlMessage::AwaitingApproval { timeout_s: 30 })), "the viewer is told to wait first: {:?}", out.controls);
+        assert!(out.videos > 0, "after the yes, the picture flows");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_viewer_gets_nothing_and_is_told() {
+        let out = approval_session(Some(false), Duration::from_secs(30), Duration::from_secs(8)).await;
+        assert_eq!(out.asked, 1);
+        assert_eq!(out.videos, 0, "no picture for a declined viewer");
+        assert!(matches!(out.viewer, Err(TransportError::Declined)), "viewer ended with {:?}", out.viewer);
+        assert!(matches!(out.host, Err(TransportError::Declined)), "host ended with {:?}", out.host);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_answer_in_time_is_a_no_even_past_the_password_time_limit() {
+        // Longer than AUTH_TIMEOUT would allow on its own: neither end may
+        // give up on the password check while the question is open.
+        let wait = AUTH_TIMEOUT + Duration::from_secs(2);
+        let out = approval_session(None, wait, wait + Duration::from_secs(8)).await;
+        assert_eq!(out.asked, 1);
+        assert_eq!(out.videos, 0);
+        assert!(matches!(out.viewer, Err(TransportError::Declined)), "viewer ended with {:?}", out.viewer);
+    }
+
     /// When the host's user disconnects the viewer, the host sends `Bye`; the
     /// viewer must end at once (before: it waited out the silence check and
     /// the reconnect grace, about 25 s).
@@ -1650,6 +1925,7 @@ mod tests {
                 auth: HostAuth::new("correct-horse"),
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                approval: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1715,6 +1991,7 @@ mod tests {
                 auth: HostAuth::new("correct-horse"),
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                approval: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1838,6 +2115,7 @@ mod tests {
                 auth: HostAuth::new(TEST_PASSWORD),
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                approval: None,
             },
         ));
         let (vtx, videos) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1946,6 +2224,7 @@ mod tests {
                     hs.lock().unwrap().push(p.clone());
                     Ok(())
                 }),
+                approval: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2172,6 +2451,7 @@ mod tests {
                 auth: HostAuth::new(TEST_PASSWORD),
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                approval: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2275,6 +2555,7 @@ mod tests {
                 auth: HostAuth::new(TEST_PASSWORD),
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                approval: None,
             },
         ));
 

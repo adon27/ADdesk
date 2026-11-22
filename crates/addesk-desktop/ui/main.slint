@@ -6,6 +6,7 @@
 import { Theme, Icons, Icon, PillButton, Glass, Dot } from "theme.slint";
 export { HomeWindow, RecentDevice } from "home.slint";
 export { ControlledBar } from "bar.slint";
+export { RequestDialog } from "request.slint";
 
 export component MainWindow inherits Window {
     in property <string> window-title: "ADdesk";
@@ -26,6 +27,9 @@ export component MainWindow inherits Window {
     in property <string> secure-label: "";
     // Set when the connection has ended (or failed); shown over the picture.
     in property <string> ended: "";
+    // A passing note over the picture (waiting to be accepted), cleared by
+    // Rust when the picture arrives.
+    in property <string> notice: "";
     // Full screen hides the title bar (Rust switches the window itself).
     in property <bool> fullscreen: false;
 
@@ -149,6 +153,25 @@ export component MainWindow inherits Window {
                         event.delta-x > 0px ? 1 : event.delta-x < 0px ? -1 : 0,
                         event.delta-y > 0px ? 1 : event.delta-y < 0px ? -1 : 0);
                     accept
+                }
+            }
+
+            // A passing note (waiting for the other side), centred.
+            if root.notice != "" && root.ended == "": Glass {
+                width: min(parent.width - 64px, 460px);
+                height: notice-text.preferred-height + 48px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 24px;
+                notice-text := Text {
+                    x: 24px;
+                    y: 24px;
+                    width: parent.width - 48px;
+                    text: root.notice;
+                    font-size: 15px;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
                 }
             }
 

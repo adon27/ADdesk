@@ -187,6 +187,7 @@ dependencies = [
  "arboard",
  "image",
  "rpassword",
+ "serde_json",
  "slint",
  "slint-build",
  "tokio",

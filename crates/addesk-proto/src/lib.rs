@@ -18,7 +18,7 @@ pub mod signal;
 /// 4: the connection-password check (`Pake*`, `AuthOk`, `AuthFailed`) before
 ///    anything else flows.
 /// 5: each end proves its device identity (`Identity`) before the check.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,6 +93,13 @@ pub enum ControlMessage {
     /// `addesk_core::auth::identity_message`). `signature` is 64 bytes (a
     /// Vec only because serde has no 64-byte arrays).
     Identity { public_key: [u8; 32], signature: Vec<u8> },
+    /// Host -> viewer (protocol 6): the password was right, and now the
+    /// person at the host is asked whether to let this viewer in; the answer
+    /// comes within `timeout_s` seconds (`AuthOk` or `Declined`).
+    AwaitingApproval { timeout_s: u16 },
+    /// Host -> viewer (protocol 6): the person at the host said no, or did
+    /// not answer in time.
+    Declined,
 }
 
 /// Encoding and decoding of protocol messages for the data channels.
@@ -122,7 +129,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 5 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 6 });
     }
 
     #[test]
@@ -153,6 +160,8 @@ mod tests {
             ControlMessage::AuthOk,
             ControlMessage::AuthFailed { retry_after_ms: 300_000 },
             ControlMessage::Identity { public_key: [3; 32], signature: vec![4; 64] },
+            ControlMessage::AwaitingApproval { timeout_s: 30 },
+            ControlMessage::Declined,
         ];
         for msg in cases {
             let bytes = wire::encode(&msg).expect("encode");

@@ -1,8 +1,8 @@
 //! ADdesk desktop app for Windows and Linux.
 //!
 //! Phase 1, task 3: a window that shows a [`Frame`] scaled to fit, and a local
-//! loopback mode that runs the whole video pipeline in one process —
-//! capture -> H.264 encode -> H.264 decode -> display — so the picture on
+//! loopback mode that runs the whole video pipeline in one process â€”
+//! capture -> H.264 encode -> H.264 decode -> display â€” so the picture on
 //! screen is what a remote viewer would actually see, not the raw capture.
 //!
 //! Run it with:
@@ -98,7 +98,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let args: Vec<String> = std::env::args().collect();
             match (args.get(2), args.get(3)) {
                 (Some(screen), Some(path)) => app::ui_snapshot(screen, path),
-                _ => Err("usage: addesk-desktop ui-snapshot <home|password|session|ended|bar> <file.png>".into()),
+                _ => Err("usage: addesk-desktop ui-snapshot <home|password|session|ended|request|bar> <file.png>".into()),
             }
         }
         // The ADdesk account (phase 3): signup, login, status, devices, ...
@@ -251,7 +251,7 @@ fn local_ipv4() -> std::net::IpAddr {
 #[cfg(windows)]
 fn run_loopback_app() -> Result<(), Box<dyn std::error::Error>> {
     let ui = MainWindow::new()?;
-    ui.set_window_title("ADdesk — local loopback".into());
+    ui.set_window_title("ADdesk â€” local loopback".into());
     let weak = ui.as_weak();
 
     // The pipeline runs off the UI thread and posts finished frames back to it.
@@ -292,7 +292,7 @@ fn loopback_worker(weak: &slint::Weak<MainWindow>) -> Result<(), Box<dyn std::er
     let mut win_frames = 0u32;
     let mut enc_sum = Duration::ZERO;
     let mut dec_sum = Duration::ZERO;
-    let mut stats_line = String::from("starting…");
+    let mut stats_line = String::from("startingâ€¦");
 
     loop {
         let frame = match pending.take() {
@@ -504,9 +504,9 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
         }
         _ => addesk_core::identity::connection_password()?,
     };
-    let (ui_events, mut ui_commands) = match ui {
-        Some(u) => (Some(u.events), Some(u.commands)),
-        None => (None, None),
+    let (ui_events, mut ui_commands, unattended) = match ui {
+        Some(u) => (Some(u.events), Some(u.commands), Some(u.unattended)),
+        None => (None, None, None),
     };
     let report = {
         let events = ui_events.clone();
@@ -519,7 +519,31 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
     report(app::HostEvent::Password(group_password(&password)));
     // Who passed the identity check last: named in the being-controlled bar
     // once they also give the right password.
-    let last_viewer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let last_viewer = std::sync::Arc::new(std::sync::Mutex::new(app::ViewerInfo::default()));
+    // With the app: a question for the person here, unless unattended access
+    // is on. The answer comes from the request dialog.
+    let ask_first: Option<Box<dyn Fn() -> Option<addesk_core::transport::Approval> + Send>> =
+        match (ui_events.clone(), unattended) {
+            (Some(events), Some(unattended)) => {
+                let who = last_viewer.clone();
+                Some(Box::new(move || {
+                    if unattended.load(std::sync::atomic::Ordering::SeqCst) {
+                        return None;
+                    }
+                    let events = events.clone();
+                    let who = who.clone();
+                    let ask: addesk_core::transport::ApprovalAsk = std::sync::Arc::new(move || {
+                        let (reply, answer) = tokio::sync::oneshot::channel();
+                        let info = who.lock().map(|w| w.clone()).unwrap_or_default();
+                        // No app to ask: the dropped reply counts as no.
+                        let _ = events.send(app::HostEvent::Request(info, reply));
+                        answer
+                    });
+                    Some(addesk_core::transport::Approval { ask, timeout: addesk_core::transport::APPROVAL_TIMEOUT })
+                }))
+            }
+            _ => None,
+        };
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel();
     let auth = addesk_core::auth::HostAuth {
         events: Some(auth_tx),
@@ -533,7 +557,7 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
             match event {
                 AuthEvent::Accepted => {
                     println!("ADdesk host: viewer gave the right password");
-                    let name = who.lock().map(|w| w.clone()).unwrap_or_default();
+                    let name = who.lock().map(|w| w.who.clone()).unwrap_or_default();
                     auth_report(app::HostEvent::Controlled(name));
                 }
                 AuthEvent::Failed { failures, retry_after } => println!(
@@ -601,16 +625,17 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
         max_bitrate_bps: bitrate::PROBE_CEILING,
         auth,
         identity: connect::identity()?,
+        // Set per session below (unattended access can change).
+        approval: None,
         peer_check: {
             let check = connect::peer_check("host", "viewer");
             let who = last_viewer.clone();
             std::sync::Arc::new(move |p: &addesk_core::auth::VerifiedPeer| {
+                // Before the check, which remembers a new device.
+                let info = app::ViewerInfo::of(p);
                 check(p)?;
                 if let Ok(mut w) = who.lock() {
-                    *w = match &p.device_id {
-                        Some(id) => format!("ID {}", id.grouped()),
-                        None => "A device on your network".to_string(),
-                    };
+                    *w = info;
                 }
                 Ok(())
             })
@@ -674,6 +699,9 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
                     return Err("the ADdesk server no longer accepts this host".into());
                 };
                 link.policy = connect::policy();
+                // The app asks the person here first, unless unattended
+                // access is on (the command-line host never asks).
+                handles.approval = ask_first.as_ref().and_then(|a| a());
                 // A fresh injector per session: when the session ends its
                 // channel closes and every key still held is released.
                 handles.input_tx = spawn_injector()?;
@@ -951,7 +979,7 @@ enum Sent {
 ///   ([`bitrate::encoder_target`]), so a slower link gets a lower bitrate
 ///   instead of a growing queue.
 /// - After [`SHARPEN_AFTER`] of stillness, the last frame is sent once more as a
-///   high-bitrate key frame, so text sharpens when you stop moving — but only
+///   high-bitrate key frame, so text sharpens when you stop moving â€” but only
 ///   if the link can carry it quickly ([`bitrate::sharp_allowed`]).
 /// - Owed key frames go out even on a still screen (re-encoding the last
 ///   frame), retried every 100 ms until there is room.
@@ -1038,6 +1066,9 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
         // viewer connects.
         while force_key_rx.try_recv().is_ok() {
             need_key = true;
+            if verbose {
+                eprintln!("host: key frame asked for");
+            }
         }
 
         // Follow the bandwidth estimate (task 4.5).
@@ -1113,7 +1144,11 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 
         // Send whatever is owed: a new picture, or a key frame.
         if let Some(last) = last.as_ref().filter(|_| dirty || need_key) {
-            match offer(&mut encoder, last, need_key, &mut win)? {
+            let sent = offer(&mut encoder, last, need_key, &mut win)?;
+            if verbose && need_key {
+                eprintln!("host: key frame offered: {sent:?}");
+            }
+            match sent {
                 Sent::Yes => {
                     dirty = false;
                     need_key = false;
@@ -1216,9 +1251,9 @@ pub(crate) fn open_session(
     use addesk_input::scancode::text_to_hid;
 
     let ui = MainWindow::new()?;
-    ui.set_window_title(format!("ADdesk — {host_ip}").into());
+    ui.set_window_title(format!("ADdesk â€” {host_ip}").into());
     ui.set_device_label(format!("{host_ip}").into());
-    ui.set_stats(format!("connecting to {host_ip} …").into());
+    ui.set_stats(format!("connecting to {host_ip} â€¦").into());
     let weak = ui.as_weak();
     let local_ip = local_ipv4();
 
@@ -1311,7 +1346,7 @@ pub(crate) fn open_session(
     let w = ui.as_weak();
     let peer_check: addesk_core::auth::PeerCheck = std::sync::Arc::new(move |p| {
         check(p)?;
-        let label = format!("End-to-end encrypted · safety number {}", p.safety_number);
+        let label = format!("End-to-end encrypted Â· safety number {}", p.safety_number);
         let _ = w.upgrade_in_event_loop(move |ui| ui.set_secure_label(label.into()));
         Ok(())
     });
@@ -1402,7 +1437,10 @@ fn decode_display_loop(
                     decode: t.elapsed(),
                 });
                 if weak
-                    .upgrade_in_event_loop(move |ui| ui.set_frame(slint::Image::from_rgba8(buf)))
+                    .upgrade_in_event_loop(move |ui| {
+                        ui.set_frame(slint::Image::from_rgba8(buf));
+                        ui.set_notice("".into());
+                    })
                     .is_err()
                 {
                     break; // window closed
@@ -1434,6 +1472,13 @@ fn stats_loop(
             Err(RecvTimeoutError::Disconnected) => break, // decode thread ended
         }
         while let Ok(msg) = control_rx.try_recv() {
+            if let addesk_core::proto::ControlMessage::AwaitingApproval { timeout_s } = msg {
+                let note = format!(
+                    "The password was right. Waiting for the person at the other device to accept (up to {timeout_s} s)â€¦"
+                );
+                let _ = weak.upgrade_in_event_loop(move |ui| ui.set_notice(note.into()));
+                continue;
+            }
             if let Some((w, h)) = stats.on_control(&msg) {
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_remote_width(w as i32);
@@ -1598,13 +1643,18 @@ fn run_view_snapshot(
         }
     });
 
-    match done_rx.recv_timeout(Duration::from_secs(20)) {
+    // Long enough for the person at the host to answer a request (30 s).
+    let started = std::time::Instant::now();
+    match done_rx.recv_timeout(Duration::from_secs(60)) {
         Ok((w, h)) => {
-            println!("view-snapshot: saved {w}x{h} decoded frame to {path}");
+            println!(
+                "view-snapshot: saved {w}x{h} decoded frame to {path} ({:.1} s after starting)",
+                started.elapsed().as_secs_f64()
+            );
             Ok(())
         }
         Err(_) => {
-            eprintln!("view-snapshot: no frame received within 20s");
+            eprintln!("view-snapshot: no frame received within 60 s");
             std::process::exit(1);
         }
     }
@@ -1853,8 +1903,8 @@ fn run_latency_probe(host_ip: connect::Target) -> Result<(), Box<dyn std::error:
             }
             if Instant::now() > deadline {
                 return Err(match heard.screen {
-                    None => format!("no connection to {host_ip} — is `addesk-desktop probe-host` running there?"),
-                    Some(_) => "connected, but the host shows no probe square — run `addesk-desktop probe-host` (not `host`) on the host PC".into(),
+                    None => format!("no connection to {host_ip} â€” is `addesk-desktop probe-host` running there?"),
+                    Some(_) => "connected, but the host shows no probe square â€” run `addesk-desktop probe-host` (not `host`) on the host PC".into(),
                 });
             }
             std::thread::sleep(Duration::from_millis(20));
