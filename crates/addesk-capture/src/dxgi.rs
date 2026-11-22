@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_INVALID_CALL,
     DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
 };
@@ -42,6 +42,19 @@ fn classify(what: &str, e: windows::core::Error) -> CaptureError {
         CaptureError::Unavailable(format!("{what}: {e}"))
     } else {
         CaptureError::Other(format!("{what}: {e}"))
+    }
+}
+
+/// Sorts an error from `AcquireNextFrame`. `DXGI_ERROR_INVALID_CALL` there
+/// means the duplication itself is no longer usable (seen after an idle host
+/// sat through display changes on a two-monitor PC, 2026-11-22): it is
+/// handled like a lost access, by creating the duplication again, instead of
+/// ending capture for good.
+fn acquire_error(e: windows::core::Error) -> CaptureError {
+    match e.code() {
+        c if c == DXGI_ERROR_WAIT_TIMEOUT => CaptureError::Timeout,
+        c if c == DXGI_ERROR_INVALID_CALL => CaptureError::AccessLost,
+        _ => classify("AcquireNextFrame", e),
     }
 }
 
@@ -209,10 +222,7 @@ impl ScreenCapturer for DxgiCapturer {
 
             self.duplication
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-                .map_err(|e| match e.code() {
-                    c if c == DXGI_ERROR_WAIT_TIMEOUT => CaptureError::Timeout,
-                    _ => classify("AcquireNextFrame", e),
-                })?;
+                .map_err(acquire_error)?;
             self.frame_held = true;
             self.acquires += 1;
             let debug = std::env::var_os("ADDESK_CAPTURE_DEBUG").is_some();
@@ -292,5 +302,25 @@ impl ScreenCapturer for DxgiCapturer {
 impl Drop for DxgiCapturer {
     fn drop(&mut self) {
         unsafe { self.release() }
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_call_from_acquire_recreates_the_duplication() {
+        let e = acquire_error(windows::core::Error::from(DXGI_ERROR_INVALID_CALL));
+        assert!(matches!(e, CaptureError::AccessLost), "{e}");
+        assert!(e.is_transient());
+    }
+
+    #[test]
+    fn acquire_errors_keep_their_meaning() {
+        assert!(matches!(acquire_error(DXGI_ERROR_WAIT_TIMEOUT.into()), CaptureError::Timeout));
+        assert!(matches!(acquire_error(DXGI_ERROR_ACCESS_LOST.into()), CaptureError::AccessLost));
+        assert!(matches!(acquire_error(DXGI_ERROR_ACCESS_DENIED.into()), CaptureError::Unavailable(_)));
+        assert!(matches!(acquire_error(E_FAIL.into()), CaptureError::Other(_)));
     }
 }

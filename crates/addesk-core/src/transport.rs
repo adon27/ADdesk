@@ -894,6 +894,9 @@ pub async fn run_host_session(
     Ok(())
 }
 
+/// How long a viewer waits for a key frame before asking again.
+const KEY_FRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Runs the viewer: negotiates with the host over `signal`, then feeds received
 /// video and control messages back through `handles` until the connection ends.
 ///
@@ -983,6 +986,10 @@ pub async fn run_viewer(
     let mut peer_verified = false;
     // This viewer sent its PakeConfirm: only then can a real AuthOk come.
     let mut confirm_sent = false;
+    // From the password check until the first key frame arrives: when to ask
+    // for one again. A still screen sends a single key frame and then nothing,
+    // so if that one is lost the picture would never come.
+    let mut key_retry_at: Option<Instant> = None;
 
     // Surviving a network switch: the restart offer waiting for its answer
     // (with when it was sent), when the connection dropped, and a restart to
@@ -1054,6 +1061,9 @@ pub async fn run_viewer(
                             if let Some(mut w) = video_mid.and_then(|mid| rtc.writer(mid)) {
                                 let _ = w.request_keyframe(None, KeyframeRequestKind::Pli);
                             }
+                        }
+                        if key_retry_at.is_some() && is_h264_keyframe(&d.data) {
+                            key_retry_at = None;
                         }
                         let _ = handles.video_tx.send(d.data.to_vec());
                     }
@@ -1145,6 +1155,7 @@ pub async fn run_viewer(
                                     if let Some(cid) = control_cid {
                                         send_control(&mut rtc, cid, &ControlMessage::RequestKeyFrame);
                                     }
+                                    key_retry_at = Some(Instant::now() + KEY_FRAME_RETRY);
                                 } else {
                                     if let Some(cid) = control_cid {
                                         send_control(&mut rtc, cid, &ControlMessage::Bye);
@@ -1240,9 +1251,19 @@ pub async fn run_viewer(
             want_restart = Some(current_ip);
             continue;
         }
+        // Still no key frame since the password check: ask again.
+        if key_retry_at.is_some_and(|t| now >= t) {
+            tracing::info!("viewer: no key frame yet; asking the host again");
+            if let Some(cid) = control_cid {
+                send_control(&mut rtc, cid, &ControlMessage::RequestKeyFrame);
+            }
+            key_retry_at = Some(now + KEY_FRAME_RETRY);
+            continue;
+        }
         let mut wake = timeout;
         let deadlines = [
             (!connected).then_some(deadline),
+            key_retry_at,
             auth_deadline,
             closing.as_ref().map(|c| c.0),
             gatherer.next_timeout(now),
@@ -1594,6 +1615,71 @@ mod tests {
             out.keyframe_pulses += 1;
         }
         out
+    }
+
+    /// A still screen sends one key frame per request and nothing else. If
+    /// that frame is lost (here: the first two requests go unanswered, as if
+    /// their key frames were dropped on the way), the viewer must keep asking
+    /// until a key frame arrives, or it shows no picture at all (seen through
+    /// the WSL NAT on 2026-11-22).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_asks_again_until_a_key_frame_arrives() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (host_link, viewer_link) = SignalLink::pair();
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (fk_tx, mut fk_rx) = mpsc::unbounded_channel::<()>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (320, 240),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: fk_tx,
+                input_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                control_in_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                max_bitrate_bps: 4_000_000,
+                auth: HostAuth::new("correct-horse"),
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: mpsc::unbounded_channel().0,
+                input_rx: mpsc::unbounded_channel().1,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: "correct-horse".into(),
+                network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+            },
+        ));
+        // The still screen: answers only the third key-frame request.
+        let feeder = tokio::spawn(async move {
+            let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+            let f = solid_frame(320, 240);
+            let mut requests = 0;
+            while fk_rx.recv().await.is_some() {
+                requests += 1;
+                if requests >= 3 && video_tx.send(enc.encode(&f, true).unwrap().data).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let got = tokio::time::timeout(Duration::from_secs(8), vrx.recv()).await;
+        host.abort();
+        viewer.abort();
+        feeder.abort();
+        let frame = got.expect("no picture: the viewer stopped asking for a key frame").expect("video channel closed");
+        assert!(is_h264_keyframe(&frame));
     }
 
     #[tokio::test(flavor = "multi_thread")]
