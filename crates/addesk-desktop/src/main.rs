@@ -9,10 +9,6 @@
 //!   `cargo run -p addesk-desktop --release` (defaults to loopback)
 //!   `cargo run -p addesk-desktop --release -- loopback`
 
-// The host-side helpers (bitrate, parts of stats) are Windows-only until the
-// Linux host (phase 5).
-#![cfg_attr(not(windows), allow(dead_code))]
-
 // The window is defined in `ui/main.slint` and compiled by `build.rs`.
 slint::include_modules!();
 
@@ -21,7 +17,15 @@ mod bitrate;
 mod connect;
 mod stats;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    // Errors as one plain line, not Rust's debug form.
+    if let Err(e) = run() {
+        eprintln!("ADdesk: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Physical pixels everywhere (capture, the GDI grab, cursor positions), also
     // on scaled displays, and before any window library sets its own default.
     #[cfg(windows)]
@@ -72,11 +76,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Connect as a viewer, save the first decoded frame to a PNG, exit.
             // Headless proof that the host->WebRTC->viewer path delivers a real
             // picture, without needing a visible window.
-            let target = target_arg(2, "usage: addesk-desktop view-snapshot <ID or host-ip> [path]");
-            let path = std::env::args()
-                .nth(3)
+            // With `--type TEXT`, it first types TEXT and Enter on the host
+            // through the input channel and saves the picture 2 s later: a
+            // headless check that input arrives and the picture follows.
+            let usage = "usage: addesk-desktop view-snapshot <ID or host-ip> [path] [--type TEXT]";
+            let target = target_arg(2, usage);
+            let args: Vec<String> = std::env::args().collect();
+            let typed = args.iter().position(|a| a == "--type").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+            let path = args
+                .get(3)
+                .filter(|a| *a != "--type")
+                .cloned()
                 .unwrap_or_else(|| "view-snapshot.png".to_string());
-            run_view_snapshot(target, &path)
+            run_view_snapshot(target, &path, typed)
         }
         "inject-selftest" => run_inject_selftest(),
         // The ADdesk account (phase 3): signup, login, status, devices, ...
@@ -442,7 +454,6 @@ fn run_snapshot(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// WebRTC, one after another. Capture/encode runs on a dedicated thread. The
 /// transport runs on a tokio runtime on this thread, or, for the probe, on
 /// another thread while this one shows the probe's square ([`run_probe_target`]).
-#[cfg(windows)]
 fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     use addesk_capture::resilient::ResilientCapture;
     use addesk_core::proto::ControlMessage;
@@ -450,14 +461,21 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::sync::mpsc;
 
     let probe = mode == HostMode::ProbeLan;
+    #[cfg(not(windows))]
+    if probe {
+        return Err("probe-host is Windows-only for now".into());
+    }
 
     let ip = local_ipv4();
 
     // The screen size comes from the display output, which works even while
     // Windows refuses capture (lock screen, display off): the host starts
     // listening anyway and begins capturing as soon as it is allowed.
-    let (width, height) = addesk_capture::primary_screen_size()?;
-    let capture = ResilientCapture::new(HostSource::from_env());
+    #[cfg(windows)]
+    let ((width, height), capture) = (addesk_capture::primary_screen_size()?, ResilientCapture::new(HostSource::from_env()));
+    // Linux (phase 5): the X11 root window. Wayland is phase 14.
+    #[cfg(not(windows))]
+    let ((width, height), capture) = (x11_screen()?, ResilientCapture::new(addesk_capture::X11Source { display: None }));
 
     // A new connection password each start (phase 2 task 1.2), unless
     // ADDESK_PASSWORD fixes one (for scripted two-PC runs).
@@ -601,6 +619,7 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
         })
     };
 
+    #[cfg(windows)]
     if probe {
         // The window needs this thread; the transport runs beside it, and the
         // window closes when the session ends.
@@ -613,11 +632,32 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
             });
         })?;
         run_probe_target(probe_to_viewer, ctrl_in_rx, (width, height))?;
-    } else {
-        drop((probe_to_viewer, ctrl_in_rx));
-        transport()?;
+        return Ok(());
     }
+    drop((probe_to_viewer, ctrl_in_rx));
+    transport()?;
     Ok(())
+}
+
+/// The X11 screen to share, with a clear message where there is none.
+#[cfg(not(windows))]
+fn x11_screen() -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    if addesk_capture::is_wayland_session() && std::env::var_os("ADDESK_FORCE_X11").is_none() {
+        return Err(concat!(
+            "this is a Wayland session. Sharing its screen needs Wayland support (planned); ",
+            "for now, log in with an X11 (\"Xorg\") session. ADDESK_FORCE_X11=1 shares the X11 display ",
+            "in DISPLAY anyway, but on Wayland that shows only X11 windows."
+        )
+        .into());
+    }
+    if std::env::var_os("DISPLAY").is_none() {
+        return Err(concat!(
+            "no X11 display: DISPLAY is not set. Run the host inside the desktop session ",
+            "(or set DISPLAY, for example DISPLAY=:0)."
+        )
+        .into());
+    }
+    Ok(addesk_capture::x11_screen_size(None).map_err(|e| format!("cannot open the X11 display: {e}"))?)
 }
 
 /// How the host is reached.
@@ -661,6 +701,26 @@ fn spawn_injector() -> Result<tokio::sync::mpsc::UnboundedSender<addesk_core::pr
         .spawn(move || {
             use addesk_input::{InputInjector, WinInjector};
             let mut injector = WinInjector::new();
+            while let Some(event) = rx.blocking_recv() {
+                if let Err(e) = injector.inject(event) {
+                    eprintln!("inject: {e}");
+                }
+            }
+            injector.release_all();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(tx)
+}
+
+/// Linux: the same over XTEST on the X11 display.
+#[cfg(not(windows))]
+fn spawn_injector() -> Result<tokio::sync::mpsc::UnboundedSender<addesk_core::proto::InputEvent>, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<addesk_core::proto::InputEvent>();
+    let mut injector = addesk_input::X11Injector::new(None).map_err(|e| e.to_string())?;
+    std::thread::Builder::new()
+        .name("inject".to_string())
+        .spawn(move || {
+            use addesk_input::InputInjector;
             while let Some(event) = rx.blocking_recv() {
                 if let Err(e) = injector.inject(event) {
                     eprintln!("inject: {e}");
@@ -757,7 +817,7 @@ impl addesk_capture::resilient::CaptureSource for HostSource {
     }
     fn first_picture(
         &mut self,
-        c: &HostCapturer,
+        c: &mut HostCapturer,
     ) -> Result<addesk_capture::Frame, addesk_capture::CaptureError> {
         let (w, h) = c.inner.size();
         addesk_capture::grab_screen_gdi(w, h)
@@ -765,7 +825,6 @@ impl addesk_capture::resilient::CaptureSource for HostSource {
 }
 
 /// What happened to a frame offered to the transport.
-#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sent {
     /// Encoded and queued for the viewer.
@@ -803,7 +862,6 @@ enum Sent {
 /// - Owed key frames go out even on a still screen (re-encoding the last
 ///   frame), retried every 100 ms until there is room.
 /// - About once a second, `HostStats` go to the viewer for its overlay.
-#[cfg(windows)]
 fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
     mut capture: addesk_capture::resilient::ResilientCapture<S>,
     mut announced: (u32, u32),
@@ -1232,11 +1290,38 @@ fn stats_loop(
     }
 }
 
+/// Types `text` and Enter on the host as key presses (US layout positions;
+/// Shift for capitals and shifted symbols).
+fn type_text(input: &tokio::sync::mpsc::UnboundedSender<addesk_core::proto::InputEvent>, text: &str) {
+    use addesk_core::proto::InputEvent;
+    use addesk_input::scancode::char_to_hid;
+    const SHIFT: u16 = 0xE1;
+    const ENTER: u16 = 0x28;
+    let key = |hid_usage: u16, pressed: bool| {
+        let _ = input.send(InputEvent::Key { hid_usage, pressed });
+    };
+    for c in text.chars() {
+        let Some(hid) = char_to_hid(c) else { continue };
+        let shifted = c.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(c);
+        if shifted {
+            key(SHIFT, true);
+        }
+        key(hid, true);
+        key(hid, false);
+        if shifted {
+            key(SHIFT, false);
+        }
+    }
+    key(ENTER, true);
+    key(ENTER, false);
+}
+
 /// Connects as a viewer, decodes the first received frame, writes it to `path`
 /// and returns. Used to verify the host->viewer path end to end without a window.
 fn run_view_snapshot(
     host_ip: connect::Target,
     path: &str,
+    typed: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let password = viewer_password()?;
     let target = host_ip.clone();
@@ -1249,14 +1334,17 @@ fn run_view_snapshot(
     let local_ip = local_ipv4();
     let (video_tx, mut video_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    // No input or stats in snapshot mode.
-    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    // No stats in snapshot mode; input only for `--type`.
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (net_tx, _net_rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<(u32, u32)>();
 
-    // Decode thread: save the first decodable frame, then signal done.
+    // Decode thread: save the first decodable frame (or, with `--type`, the
+    // latest one 2 s after typing), then signal done.
     let path_owned = path.to_string();
     std::thread::spawn(move || {
+        use std::time::Instant;
+        use tokio::sync::mpsc::error::TryRecvError;
         let mut decoder = match H264Decoder::new() {
             Ok(d) => d,
             Err(e) => {
@@ -1264,25 +1352,51 @@ fn run_view_snapshot(
                 return;
             }
         };
-        while let Some(data) = video_rx.blocking_recv() {
-            match decoder.decode(&data) {
-                Ok(Some(frame)) => {
-                    let buf = bgra_frame_to_rgba_buffer(&frame);
-                    if let Err(e) = image::save_buffer(
-                        &path_owned,
-                        buf.as_bytes(),
-                        frame.width,
-                        frame.height,
-                        image::ExtendedColorType::Rgba8,
-                    ) {
-                        eprintln!("view-snapshot: save: {e}");
-                        return;
+        let save = |frame: &addesk_capture::Frame| {
+            let buf = bgra_frame_to_rgba_buffer(frame);
+            if let Err(e) = image::save_buffer(
+                &path_owned,
+                buf.as_bytes(),
+                frame.width,
+                frame.height,
+                image::ExtendedColorType::Rgba8,
+            ) {
+                eprintln!("view-snapshot: save: {e}");
+                return false;
+            }
+            let _ = done_tx.send((frame.width, frame.height));
+            true
+        };
+        let mut typing = typed;
+        let mut typed_at: Option<Instant> = None;
+        let mut latest = None;
+        loop {
+            match video_rx.try_recv() {
+                Ok(data) => match decoder.decode(&data) {
+                    Ok(Some(frame)) => {
+                        if let Some(text) = typing.take() {
+                            type_text(&input_tx, &text);
+                            println!("view-snapshot: typed {text:?} and Enter");
+                            typed_at = Some(Instant::now());
+                        } else if typed_at.is_none() {
+                            save(&frame);
+                            return;
+                        }
+                        latest = Some(frame);
                     }
-                    let _ = done_tx.send((frame.width, frame.height));
-                    return;
+                    Ok(None) => {}
+                    Err(e) => eprintln!("view-snapshot: decode: {e}"),
+                },
+                Err(TryRecvError::Empty) => {
+                    if let (Some(t), Some(frame)) = (typed_at, &latest) {
+                        if t.elapsed() >= Duration::from_secs(2) {
+                            save(frame);
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("view-snapshot: decode: {e}"),
+                Err(TryRecvError::Disconnected) => return,
             }
         }
     });
@@ -1316,13 +1430,13 @@ fn run_view_snapshot(
         }
     });
 
-    match done_rx.recv_timeout(Duration::from_secs(15)) {
+    match done_rx.recv_timeout(Duration::from_secs(20)) {
         Ok((w, h)) => {
             println!("view-snapshot: saved {w}x{h} decoded frame to {path}");
             Ok(())
         }
         Err(_) => {
-            eprintln!("view-snapshot: no frame received within 15s");
+            eprintln!("view-snapshot: no frame received within 20s");
             std::process::exit(1);
         }
     }
@@ -1356,7 +1470,9 @@ fn run_inject_selftest() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Where the probe square goes on the host (physical pixels, primary monitor).
+#[cfg(windows)]
 const PROBE_X: i32 = 160;
+#[cfg(windows)]
 const PROBE_Y: i32 = 160;
 
 /// The host side of the latency probe (`addesk-desktop probe-host`): shows the
@@ -1786,9 +1902,4 @@ fn run_snapshot(_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(1);
 }
 
-#[cfg(not(windows))]
-fn run_host_app(_mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("host needs the Windows DXGI capturer; not available on this platform yet");
-    std::process::exit(1);
-}
 

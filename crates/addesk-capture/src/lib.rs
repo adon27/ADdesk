@@ -11,6 +11,12 @@ pub mod gdi;
 
 pub mod resilient;
 
+#[cfg(target_os = "linux")]
+pub mod x11;
+
+#[cfg(target_os = "linux")]
+pub use x11::{is_wayland_session, x11_screen_size, X11Capturer, X11Source};
+
 #[cfg(windows)]
 pub use gdi::{grab_screen_gdi, make_process_dpi_aware};
 

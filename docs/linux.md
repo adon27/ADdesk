@@ -1,7 +1,7 @@
 # ADdesk on Linux
 
 Date: 2026-11-22
-Status: the **viewer** runs on Linux and ships as an AppImage. Sharing a Linux screen (the host) is phase 5 (X11 first, then Wayland through the portal).
+Status: Linux works as **viewer and host** (X11) and ships as an AppImage. The Wayland host is phase 14.
 
 ## What works on Linux today
 
@@ -11,7 +11,9 @@ Status: the **viewer** runs on Linux and ships as an AppImage. Sharing a Linux s
 | `view-snapshot <ID or IP> [path]` | yes | Saves the first decoded frame to a PNG; useful for checks without a screen. |
 | `account …`, `peers …`, `info` | yes | Same as on Windows. |
 | no arguments | asks for an ID | A double-clicked AppImage opens a terminal and asks which device to view. |
-| `host`, `host-lan`, `loopback`, `snapshot`, `latency-probe`, `inject-selftest` | not yet | Need screen capture and input injection on Linux (phase 5). |
+| `view-snapshot … --type TEXT` | yes | Types TEXT and Enter on the host, then saves the picture: a headless input check. |
+| `host`, `host-lan` | yes, on X11 | Shares the X11 screen (all monitors as one picture) and takes mouse and keyboard through XTEST. It needs `DISPLAY` and an X11 session; in a Wayland session it says so and stops (Wayland is phase 14). Phase 5, see `phase-5-tasks.md`. |
+| `loopback`, `snapshot`, `probe-host`, `latency-probe`, `inject-selftest` | not yet | Windows-only test tools. |
 
 ## The AppImage
 
@@ -19,7 +21,8 @@ Status: the **viewer** runs on Linux and ships as an AppImage. Sharing a Linux s
 
 ```sh
 chmod +x ADdesk-0.0.1-x86_64.AppImage
-./ADdesk-0.0.1-x86_64.AppImage view 123 456 789
+./ADdesk-0.0.1-x86_64.AppImage view 123 456 789   # view another device
+./ADdesk-0.0.1-x86_64.AppImage host               # share this X11 screen
 ```
 
 **Which systems.** It is built on Ubuntu 20.04, so it needs glibc 2.31 or newer: Ubuntu 20.04+, Debian 11+, Fedora 32+, RHEL / Rocky / Alma 9+, openSUSE Leap 15.3+ and Tumbleweed, Arch, Manjaro, Mint 20+, Pop!_OS 20.04+. It runs under X11 and Wayland (through XWayland or natively; winit picks Wayland when `WAYLAND_DISPLAY` is set).

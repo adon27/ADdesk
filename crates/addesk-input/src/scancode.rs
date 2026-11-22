@@ -128,6 +128,45 @@ pub fn hid_to_scancode(hid: u16) -> Option<Scancode> {
     })
 }
 
+/// HID usage (keyboard page) to Linux evdev key code, for usages 0x00..=0x73:
+/// the kernel's own table (`hid_keyboard` in `drivers/hid/hid-input.c`).
+/// 0 means no key. On X11 the keycode is this plus 8 ([`hid_to_x11_keycode`]).
+#[rustfmt::skip]
+const HID_TO_EVDEV: [u8; 0x74] = [
+    0,   0,   0,   0,  30,  48,  46,  32,  18,  33,  34,  35,  23,  36,  37,  38, // 0x00
+   50,  49,  24,  25,  16,  19,  31,  20,  22,  47,  17,  45,  21,  44,   2,   3, // 0x10
+    4,   5,   6,   7,   8,   9,  10,  11,  28,   1,  14,  15,  57,  12,  13,  26, // 0x20
+   27,  43,  43,  39,  40,  41,  51,  52,  53,  58,  59,  60,  61,  62,  63,  64, // 0x30
+   65,  66,  67,  68,  87,  88,  99,  70, 119, 110, 102, 104, 111, 107, 109, 106, // 0x40
+  105, 108, 103,  69,  98,  55,  74,  78,  96,  79,  80,  81,  75,  76,  77,  71, // 0x50
+   72,  73,  82,  83,  86, 127, 116, 117, 183, 184, 185, 186, 187, 188, 189, 190, // 0x60
+  191, 192, 193, 194,                                                             // 0x70
+];
+
+/// Maps a HID usage code to a Linux evdev key code (`KEY_*`), or `None`.
+pub fn hid_to_evdev(hid: u16) -> Option<u16> {
+    let code = match hid {
+        0..=0x73 => HID_TO_EVDEV[hid as usize] as u16,
+        // Modifiers: Ctrl, Shift, Alt, Meta; left then right.
+        0xE0 => 29,
+        0xE1 => 42,
+        0xE2 => 56,
+        0xE3 => 125,
+        0xE4 => 97,
+        0xE5 => 54,
+        0xE6 => 100,
+        0xE7 => 126,
+        _ => 0,
+    };
+    (code != 0).then_some(code)
+}
+
+/// The X11 keycode for a HID usage on a server with the standard evdev
+/// keycodes (Xorg's evdev and libinput drivers, Xvfb, Xwayland): evdev + 8.
+pub fn hid_to_x11_keycode(hid: u16) -> Option<u8> {
+    hid_to_evdev(hid).and_then(|c| u8::try_from(c + 8).ok())
+}
+
 /// Maps a typed character to the HID usage of the physical key that produces it
 /// on a US layout. Shifted symbols map to the same key as their unshifted form
 /// (`!` -> the `1` key): Shift arrives as its own key event, so the host gets
@@ -249,5 +288,55 @@ mod tests {
     fn unmapped_returns_none() {
         assert_eq!(hid_to_scancode(0x00), None);
         assert_eq!(hid_to_scancode(0xFFFF), None);
+    }
+}
+
+#[cfg(test)]
+mod evdev_tests {
+    use super::*;
+
+    #[test]
+    fn evdev_matches_the_windows_scan_code_for_every_plain_key() {
+        // For keys without the 0xE0 prefix, evdev codes are the set 1 scan
+        // codes, so the two tables check each other.
+        let mut checked = 0;
+        for hid in 0..=0xFFu16 {
+            if let Some(sc) = hid_to_scancode(hid) {
+                if !sc.extended {
+                    assert_eq!(hid_to_evdev(hid), Some(sc.code), "HID {hid:#x}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 65, "only {checked} keys compared");
+    }
+
+    #[test]
+    fn extended_keys_have_their_own_evdev_codes() {
+        // KEY_INSERT, KEY_HOME, KEY_PAGEUP, KEY_DELETE, KEY_END, KEY_PAGEDOWN,
+        // KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP.
+        let nav = [(0x49, 110), (0x4A, 102), (0x4B, 104), (0x4C, 111), (0x4D, 107), (0x4E, 109), (0x4F, 106), (0x50, 105), (0x51, 108), (0x52, 103)];
+        for (hid, evdev) in nav {
+            assert_eq!(hid_to_evdev(hid), Some(evdev), "HID {hid:#x}");
+        }
+        // KEY_LEFTMETA, KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_RIGHTMETA.
+        assert_eq!(hid_to_evdev(0xE3), Some(125));
+        assert_eq!(hid_to_evdev(0xE4), Some(97));
+        assert_eq!(hid_to_evdev(0xE6), Some(100));
+        assert_eq!(hid_to_evdev(0xE7), Some(126));
+        // Every key the Windows side knows is known here too.
+        for hid in 0..=0xFFu16 {
+            if hid_to_scancode(hid).is_some() {
+                assert!(hid_to_evdev(hid).is_some(), "HID {hid:#x} missing");
+            }
+        }
+    }
+
+    #[test]
+    fn x11_keycodes_are_evdev_plus_eight() {
+        assert_eq!(hid_to_x11_keycode(0x04), Some(38)); // a
+        assert_eq!(hid_to_x11_keycode(0x28), Some(36)); // Return
+        assert_eq!(hid_to_x11_keycode(0x00), None);
+        assert_eq!(hid_to_x11_keycode(0x99), None);
     }
 }

@@ -16,7 +16,7 @@ use crate::{CaptureError, Frame, ScreenCapturer};
 pub trait CaptureSource {
     type Capturer: ScreenCapturer;
     fn open(&mut self) -> Result<Self::Capturer, CaptureError>;
-    fn first_picture(&mut self, capturer: &Self::Capturer) -> Result<Frame, CaptureError>;
+    fn first_picture(&mut self, capturer: &mut Self::Capturer) -> Result<Frame, CaptureError>;
 }
 
 /// What one call to [`ResilientCapture::next`] produced.
@@ -107,7 +107,7 @@ impl<S: CaptureSource> ResilientCapture<S> {
             }
         }
         let opened = match self.source.open() {
-            Ok(capturer) => match self.source.first_picture(&capturer) {
+            Ok(mut capturer) => match self.source.first_picture(&mut capturer) {
                 Ok(frame) => Ok((capturer, frame)),
                 Err(e) => Err(e),
             },
@@ -143,7 +143,7 @@ impl CaptureSource for DxgiSource {
     fn open(&mut self) -> Result<crate::DxgiCapturer, CaptureError> {
         crate::DxgiCapturer::new()
     }
-    fn first_picture(&mut self, capturer: &crate::DxgiCapturer) -> Result<Frame, CaptureError> {
+    fn first_picture(&mut self, capturer: &mut crate::DxgiCapturer) -> Result<Frame, CaptureError> {
         let (w, h) = capturer.size();
         crate::grab_screen_gdi(w, h)
     }
@@ -192,7 +192,7 @@ mod tests {
                 Err(e) => Err(e),
             }
         }
-        fn first_picture(&mut self, _c: &FakeCapturer) -> Result<Frame, CaptureError> {
+        fn first_picture(&mut self, _c: &mut FakeCapturer) -> Result<Frame, CaptureError> {
             Ok(self.pending_first.take().unwrap())
         }
     }

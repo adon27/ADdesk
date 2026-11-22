@@ -131,7 +131,9 @@ name = "addesk-capture"
 version = "0.0.1"
 dependencies = [
  "image",
+ "libc",
  "windows 0.58.0",
+ "x11rb",
 ]
 
 [[package]]
@@ -203,6 +205,7 @@ version = "0.0.1"
 dependencies = [
  "addesk-proto",
  "windows 0.58.0",
+ "x11rb",
 ]
 
 [[package]]
