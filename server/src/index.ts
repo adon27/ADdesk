@@ -9,6 +9,7 @@
 // account.rs.
 
 import { handleAccount } from "./account";
+import { RETRY_AFTER_SECONDS, overLimit } from "./limits";
 import { ProtocolError, isDeviceId, parseRegisterRequest } from "./protocol";
 import { register } from "./registry";
 
@@ -20,6 +21,13 @@ const MAX_BODY_BYTES = 1024;
 
 function httpError(status: number, code: string, message: string): Response {
   return Response.json({ code, message }, { status });
+}
+
+function tooMany(): Response {
+  return Response.json(
+    { code: "rate_limited", message: "too many requests from this address; try again in a minute" },
+    { status: 429, headers: { "Retry-After": String(RETRY_AFTER_SECONDS) } },
+  );
 }
 
 async function registerDevice(request: Request, env: Env): Promise<Response> {
@@ -56,6 +64,7 @@ export default {
     if (parts[0] === "v1" && parts[1] === "devices") {
       if (parts.length === 2) {
         if (request.method !== "POST") return httpError(405, "bad_request", "use POST");
+        if (await overLimit(env.RL_REGISTER, request, "register")) return tooMany();
         return registerDevice(request, env);
       }
       if (parts.length === 4 && parts[3] === "ws") {
@@ -65,6 +74,7 @@ export default {
         if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
           return httpError(426, "bad_request", "expected a WebSocket upgrade");
         }
+        if (await overLimit(env.RL_CONNECT, request, "connect")) return tooMany();
         return env.DEVICE.getByName(id).fetch(request);
       }
     }

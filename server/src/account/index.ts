@@ -7,6 +7,7 @@
 // the server's pepper.
 
 import { ProtocolError, b64encode as b64 } from "../protocol";
+import { RETRY_AFTER_SECONDS, overLimit, type LimitEnv } from "../limits";
 import { AuthError, verifySignedRequest } from "./auth";
 import {
   RECOVERY_CODE_COUNT,
@@ -24,7 +25,7 @@ import {
 import type { GuardAnswer } from "./guard";
 import { DEFAULT_KDF, kdfAcceptable, parse, type AccountErrorCode, type ActivityKind, type KdfParams } from "./protocol";
 
-export interface AccountEnv {
+export interface AccountEnv extends LimitEnv {
   DB: D1Database;
   DEVICE: DurableObjectNamespace<import("../room").DeviceRoom>;
   ACCOUNT_GUARD: DurableObjectNamespace<import("./guard").AccountGuard>;
@@ -86,6 +87,14 @@ export async function handleAccount(request: Request, env: AccountEnv, path: str
   const a = new Accounts(env, env.ACCOUNT_PEPPER, env.SALT_SECRET, now);
   try {
     const route = `${request.method} ${path}`;
+    // Per address: the endpoints where passwords are tried get a tight limit,
+    // the rest a loose one. Answered like the per-account lockout, so clients
+    // already know what to do.
+    const passwordRoutes = ["POST /v1/account/prelogin", "POST /v1/account/signup", "POST /v1/account/login", "POST /v1/account/recover"];
+    const auth = passwordRoutes.includes(route);
+    if (await overLimit(auth ? env.RL_ACCOUNT_AUTH : env.RL_ACCOUNT, request, auth ? "account-auth" : "account")) {
+      throw new Refusal("locked", "too many requests from this address; try again in a minute", RETRY_AFTER_SECONDS * 1000);
+    }
     if (route === "POST /v1/account/prelogin") {
       return Response.json(await a.prelogin(parse.prelogin(await jsonBody(request))));
     }
