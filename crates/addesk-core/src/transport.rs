@@ -1175,6 +1175,13 @@ pub async fn run_viewer(
                             }
                             // Nothing from the host reaches the app before the check.
                             _ if !authed => {}
+                            // The host ended the session (its user pressed
+                            // Disconnect): end now, not after the silence and
+                            // reconnect timeouts.
+                            ControlMessage::Bye => {
+                                tracing::info!("viewer: the host ended the session");
+                                return Ok(());
+                            }
                             msg => {
                                 let _ = handles.control_tx.send(msg);
                             }
@@ -1615,6 +1622,70 @@ mod tests {
             out.keyframe_pulses += 1;
         }
         out
+    }
+
+    /// When the host's user disconnects the viewer, the host sends `Bye`; the
+    /// viewer must end at once (before: it waited out the silence check and
+    /// the reconnect grace, about 25 s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_ends_at_once_when_the_host_says_bye() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (host_link, viewer_link) = SignalLink::pair();
+        let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (fk_tx, mut fk_rx) = mpsc::unbounded_channel::<()>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (320, 240),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: fk_tx,
+                input_tx: mpsc::unbounded_channel().0,
+                control_out_rx: out_rx,
+                control_in_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                max_bitrate_bps: 4_000_000,
+                auth: HostAuth::new("correct-horse"),
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: mpsc::unbounded_channel().0,
+                input_rx: mpsc::unbounded_channel().1,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: "correct-horse".into(),
+                network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+            },
+        ));
+        let feeder = tokio::spawn(async move {
+            let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+            let f = solid_frame(320, 240);
+            while fk_rx.recv().await.is_some() {
+                if video_tx.send(enc.encode(&f, true).unwrap().data).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // In session: a picture arrives.
+        tokio::time::timeout(Duration::from_secs(8), vrx.recv()).await.expect("no picture").expect("video closed");
+        // The host's user disconnects.
+        out_tx.send(ControlMessage::Bye).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(3), viewer).await;
+        host.abort();
+        feeder.abort();
+        let result = ended.expect("the viewer did not end within 3 s of the host's Bye").unwrap();
+        assert!(result.is_ok(), "ended with {result:?}");
     }
 
     /// A still screen sends one key frame per request and nothing else. If
