@@ -38,7 +38,8 @@ export interface IceServer {
 
 export type ClientMessage =
   | { type: "hello"; role: Role; device_id: string; signature: Uint8Array }
-  | { type: "relay"; payload: Record<string, unknown> };
+  | { type: "relay"; payload: Record<string, unknown> }
+  | { type: "end_session" };
 
 /** Thrown for any message that does not follow the protocol. */
 export class ProtocolError extends Error {}
@@ -112,6 +113,10 @@ export function parseClientMessage(json: unknown): ClientMessage {
       exactKeys(json, ["type", "payload"]);
       if (!isObject(json.payload)) throw new ProtocolError("payload must be an object");
       return { type: "relay", payload: json.payload };
+    }
+    case "end_session": {
+      exactKeys(json, ["type"]);
+      return { type: "end_session" };
     }
     default:
       throw new ProtocolError("unknown message type");

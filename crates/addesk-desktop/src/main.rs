@@ -434,7 +434,18 @@ fn run_host_app(mode: HostMode) -> Result<(), Box<dyn std::error::Error>> {
     // A new connection password each start (phase 2 task 1.2), unless
     // ADDESK_PASSWORD fixes one (for scripted two-PC runs).
     let password = match std::env::var("ADDESK_PASSWORD") {
-        Ok(p) if !p.trim().is_empty() => addesk_core::auth::normalize_password(&p),
+        Ok(p) if !p.trim().is_empty() => {
+            // A fixed password must not be guessable (review finding 8).
+            let p = addesk_core::auth::normalize_password(&p);
+            if p.chars().count() < addesk_core::identity::PASSWORD_LEN {
+                return Err(format!(
+                    "ADDESK_PASSWORD is too short: use at least {} characters (or leave it unset for a random one)",
+                    addesk_core::identity::PASSWORD_LEN
+                )
+                .into());
+            }
+            p
+        }
         _ => addesk_core::identity::connection_password()?,
     };
     let (auth_tx, mut auth_rx) = mpsc::unbounded_channel();

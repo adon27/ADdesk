@@ -356,3 +356,39 @@ describe("configuration", () => {
 
 void clock;
 void now;
+
+describe("review fixes (phase 4)", () => {
+  it("lets only one of many parallel wrong sign-ins through to the check (finding 3)", async () => {
+    const { email } = await signup(await newDevice());
+    const devices = await Promise.all(Array.from({ length: 10 }, () => newDevice()));
+    const results = await Promise.all(devices.map((d) => login(d, email, key(9))));
+    const codes = results.map((r) => r.json.code);
+    expect(codes.filter((c) => c === "invalid_credentials")).toHaveLength(1);
+    expect(codes.filter((c) => c === "locked")).toHaveLength(9);
+  });
+
+  it("refuses settings other than the default, even stronger ones (finding 7)", async () => {
+    const d = await newDevice();
+    const r = await call(d, "POST", "/v1/account/signup", {
+      email: freshEmail(),
+      salt: salt(),
+      kdf: { ...KDF, memory_kib: 131072 },
+      auth_key: key(1),
+      device_name: "X",
+    });
+    expect(r.json.code).toBe("bad_request");
+  });
+
+  it("stores two-factor secrets sealed, not as the raw secret (finding 9)", async () => {
+    const a = await newDevice();
+    const { accountId } = await signup(a);
+    const setup = await call(a, "POST", "/v1/account/2fa/setup", {});
+    const row = await env.DB.prepare("SELECT totp_pending FROM accounts WHERE id = ?").bind(accountId).first<{ totp_pending: number[] }>();
+    const stored = Uint8Array.from(row!.totp_pending);
+    expect(stored.length).toBe(12 + 20 + 16); // nonce, secret, tag
+    const raw = new TextEncoder().encode(setup.json.secret);
+    expect(stored).not.toEqual(raw);
+    // And it still works.
+    expect((await call(a, "POST", "/v1/account/2fa/confirm", { code: await totpFor(setup.json.secret) })).status).toBe(200);
+  });
+});

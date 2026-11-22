@@ -74,3 +74,18 @@ describe("rate limits", () => {
     expect(health.status).toBe(200);
   });
 });
+
+describe("addresses as limit keys (finding 6)", () => {
+  it("keys IPv6 by its /64 and IPv4 as it is", async () => {
+    const { ipv6Prefix64 } = await import("../src/limits");
+    expect(ipv6Prefix64("2001:db8:1:2:3:4:5:6")).toBe("2001:db8:1:2::/64");
+    expect(ipv6Prefix64("2001:db8:1:2::9")).toBe("2001:db8:1:2::/64");
+    expect(ipv6Prefix64("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(ipv6Prefix64("::1")).toBe("0:0:0:0::/64");
+    expect(ipv6Prefix64("2001:0DB8:0001:0002::")).toBe("2001:db8:1:2::/64");
+    const req = (ip: string) => new Request(`${BASE}/`, { headers: { "CF-Connecting-IP": ip } });
+    expect(clientAddress(req("2001:db8:1:2:aaaa::1"))).toBe(clientAddress(req("2001:db8:1:2:bbbb::7")));
+    expect(clientAddress(req("2001:db8:1:3::1"))).not.toBe(clientAddress(req("2001:db8:1:2::1")));
+    expect(clientAddress(req("203.0.113.7"))).toBe("203.0.113.7");
+  });
+});

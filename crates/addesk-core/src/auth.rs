@@ -181,15 +181,34 @@ pub const LOCKOUT: Duration = Duration::from_secs(5 * 60);
 /// confirmation. After each failure the next attempt waits 1, 2, 4, 8 s; after
 /// [`LOCK_AFTER`] failures, [`LOCKOUT`]. With an 8-character password from 31
 /// characters (about 2^39.6) that leaves an online guesser no real chance.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AttemptLimiter {
     failures: u32,
     next_allowed: Option<Instant>,
+    lock_after: u32,
 }
+
+impl Default for AttemptLimiter {
+    fn default() -> Self {
+        Self { failures: 0, next_allowed: None, lock_after: LOCK_AFTER }
+    }
+}
+
+/// Failures, from all viewers together, before the host refuses everyone for
+/// [`LOCKOUT`]. Looser than the per-viewer limit: one attacker can lock out
+/// only its own key, and only a flood from many keys reaches this.
+pub const GLOBAL_LOCK_AFTER: u32 = 20;
+/// Viewer keys remembered by the per-viewer limiter (bounds its memory).
+const MAX_TRACKED_VIEWERS: usize = 4096;
 
 impl AttemptLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The shared limiter across all viewers ([`GLOBAL_LOCK_AFTER`]).
+    pub fn global() -> Self {
+        Self { lock_after: GLOBAL_LOCK_AFTER, ..Self::default() }
     }
 
     /// `Ok` if an attempt may start now, else how long until one may.
@@ -204,10 +223,11 @@ impl AttemptLimiter {
     /// so far and how long until the next attempt is allowed.
     pub fn record_failure(&mut self, now: Instant) -> (u32, Duration) {
         self.failures += 1;
-        let delay = if self.failures >= LOCK_AFTER {
+        let delay = if self.failures >= self.lock_after {
             LOCKOUT
         } else {
-            Duration::from_secs(1 << (self.failures - 1))
+            // 1, 2, 4, then 8 s at most until the lockout.
+            Duration::from_secs(1 << (self.failures - 1).min(3))
         };
         self.next_allowed = Some(now + delay);
         (self.failures, delay)
@@ -243,15 +263,61 @@ pub enum AuthEvent {
 pub struct HostAuth {
     /// The connection password the host shows.
     pub password: String,
+    /// The shared limit across all viewers ([`AttemptLimiter::global`]).
     /// Shared across sessions, so reconnecting does not reset the count.
     pub limiter: std::sync::Arc<std::sync::Mutex<AttemptLimiter>>,
+    /// The strict limit per viewer device key (review finding 5: a shared
+    /// strict limit let any one device lock everyone out).
+    pub per_viewer: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], AttemptLimiter>>>,
     /// Where to report attempts (optional).
     pub events: Option<tokio::sync::mpsc::UnboundedSender<AuthEvent>>,
+    /// Test-only: make the host lie, skipping every check.
+    #[cfg(test)]
+    pub(crate) say_ok_at_once: bool,
 }
 
 impl HostAuth {
     pub fn new(password: impl Into<String>) -> Self {
-        Self { password: password.into(), limiter: Default::default(), events: None }
+        Self {
+            password: password.into(),
+            limiter: std::sync::Arc::new(std::sync::Mutex::new(AttemptLimiter::global())),
+            per_viewer: Default::default(),
+            events: None,
+            #[cfg(test)]
+            say_ok_at_once: false,
+        }
+    }
+
+    /// May `viewer` try now? Both its own limit and the shared one must allow it.
+    pub(crate) fn check_attempt(&self, viewer: &[u8; 32], now: Instant) -> Result<(), Duration> {
+        let own = self.per_viewer.lock().unwrap().get(viewer).map(|l| l.check(now)).unwrap_or(Ok(()));
+        let all = self.limiter.lock().unwrap().check(now);
+        match (own, all) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(a), Err(b)) => Err(a.max(b)),
+            (Err(w), _) | (_, Err(w)) => Err(w),
+        }
+    }
+
+    /// Counts an attempt by `viewer` against both limits. Returns its own
+    /// failure count and the longer of the two waits.
+    pub(crate) fn count_attempt(&self, viewer: &[u8; 32], now: Instant) -> (u32, Duration) {
+        let (failures, own_wait) = {
+            let mut map = self.per_viewer.lock().unwrap();
+            if map.len() >= MAX_TRACKED_VIEWERS && !map.contains_key(viewer) {
+                // Forget the ones that are not waiting out a delay.
+                map.retain(|_, l| l.check(now).is_err());
+            }
+            map.entry(*viewer).or_default().record_failure(now)
+        };
+        let (_, all_wait) = self.limiter.lock().unwrap().record_failure(now);
+        (failures, own_wait.max(all_wait))
+    }
+
+    /// The right password: clears this viewer's count and the shared one.
+    pub(crate) fn clear_attempts(&self, viewer: &[u8; 32]) {
+        self.per_viewer.lock().unwrap().remove(viewer);
+        self.limiter.lock().unwrap().record_success();
     }
 
     pub(crate) fn report(&self, event: AuthEvent) {
@@ -555,6 +621,30 @@ mod tests {
         let (_, b2, c2) = HostPake::respond("k7m2p9xq", &a1, &f).unwrap();
         assert_ne!(b1, b2);
         assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn one_viewer_cannot_lock_out_another_but_a_flood_reaches_the_shared_cap() {
+        let auth = HostAuth::new("k7m2p9xq");
+        let t0 = Instant::now();
+        let attacker = [1u8; 32];
+        let user = [2u8; 32];
+        for _ in 0..LOCK_AFTER {
+            auth.count_attempt(&attacker, t0);
+        }
+        assert!(auth.check_attempt(&attacker, t0 + Duration::from_secs(60)).is_err(), "the attacker is not locked");
+        // The shared waits are capped at 8 s, so the user gets in shortly after.
+        assert!(auth.check_attempt(&user, t0 + Duration::from_secs(9)).is_ok(), "the user was locked out by the attacker");
+        // Many keys together reach the shared lockout.
+        let auth = HostAuth::new("k7m2p9xq");
+        for i in 0..GLOBAL_LOCK_AFTER {
+            auth.count_attempt(&[i as u8 + 10; 32], t0);
+        }
+        assert!(auth.check_attempt(&user, t0 + Duration::from_secs(60)).is_err(), "no shared cap");
+        assert!(auth.check_attempt(&user, t0 + LOCKOUT).is_ok());
+        // A success clears both.
+        auth.clear_attempts(&user);
+        assert!(auth.check_attempt(&user, t0).is_ok());
     }
 
     #[test]

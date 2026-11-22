@@ -86,6 +86,11 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
           throw new ProtocolError("wait for the answer to your hello");
         case "host":
         case "viewer":
+          if (msg.type === "end_session") {
+            if (att.state !== "host") throw new ProtocolError("only the host ends a session");
+            this.endSession(att.target);
+            return;
+          }
           if (msg.type !== "relay") throw new ProtocolError("already said hello");
           this.relay(ws, att.state, msg.payload);
           return;
@@ -195,6 +200,15 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
       return;
     }
     send(peer, serverMessage.relay(payload));
+  }
+
+  /** The host's session is over: tell the viewer and free the slot. */
+  private endSession(target: string) {
+    for (const viewer of this.sockets("viewer")) {
+      send(viewer, serverMessage.peerLeft());
+      this.attach(viewer, { state: "gone", target });
+      closeQuietly(viewer, CLOSE_NORMAL, "session ended");
+    }
   }
 
   /** A connection has gone: tell its peer. Safe to call more than once. */

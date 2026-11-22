@@ -209,6 +209,7 @@ pub async fn connect_viewer(
         ServerMessage::PeerJoined { ice_servers, peer } => (ice_servers, peer),
         other => return Err(unexpected(other)),
     };
+    check_announced_peer(target, &peer)?;
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -220,6 +221,19 @@ pub async fn connect_viewer(
         let _ = ws.close(None).await;
     });
     Ok(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default(), peer: Some(peer) })
+}
+
+/// The server must pair a viewer with the device it asked for. A server that
+/// announces some other ID (with a key of its own) would otherwise slip past
+/// the remembered-keys check, which is keyed by ID (review finding 2).
+fn check_announced_peer(target: &DeviceId, peer: &PeerInfo) -> Result<(), SignalError> {
+    if &peer.device_id != target {
+        return Err(SignalError::Protocol(format!(
+            "the server paired this viewer with {} instead of {}; refusing",
+            peer.device_id, target
+        )));
+    }
+    Ok(())
 }
 
 /// One session's ends of its link, held by the pump.
@@ -282,7 +296,14 @@ async fn pump(
             },
             Step::Outgoing(Some(payload)) => send(ws, &ClientMessage::Relay { payload }).await?,
             // The transport dropped its link: this session is over for us.
-            Step::Outgoing(None) => *session = None,
+            // A host tells the server, which frees the viewer slot (otherwise
+            // a viewer could hold it after the session ended).
+            Step::Outgoing(None) => {
+                *session = None;
+                if on_joined.is_some() {
+                    send(ws, &ClientMessage::EndSession).await?;
+                }
+            }
             Step::Ping => {
                 ws.send(Message::text("ping")).await.map_err(|e| SignalError::Network(e.to_string()))?;
             }
@@ -387,6 +408,15 @@ mod tests {
         let id = DeviceId::new("123456789").unwrap();
         assert_eq!(ws_url("http://127.0.0.1:8787", &id), "ws://127.0.0.1:8787/v1/devices/123456789/ws");
         assert_eq!(ws_url("https://example.com/", &id), "wss://example.com/v1/devices/123456789/ws");
+    }
+
+    #[test]
+    fn a_pairing_with_another_id_than_the_one_asked_for_is_refused() {
+        let want = DeviceId::new("123456789").unwrap();
+        let ok = PeerInfo { device_id: want.clone(), public_key: [1; 32] };
+        let other = PeerInfo { device_id: DeviceId::new("987654321").unwrap(), public_key: [1; 32] };
+        assert!(check_announced_peer(&want, &ok).is_ok());
+        assert!(matches!(check_announced_peer(&want, &other), Err(SignalError::Protocol(_))));
     }
 
     #[test]

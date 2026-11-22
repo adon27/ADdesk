@@ -140,9 +140,17 @@ async fn host_and_viewer_meet_by_id_and_stream() {
     let video = tokio::time::timeout(Duration::from_secs(15), vrx.recv()).await.expect("no video");
     assert!(video.is_some_and(|v| !v.is_empty()));
 
-    // The host stays online for the next viewer after this one.
-    viewer_task.abort();
+    // The host's session ends while the old viewer is still connected: the
+    // host tells the server (end_session), so the slot is free for the next
+    // viewer (review finding 5) and the host stays online.
     host_task.abort();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (next_identity, next_id) = new_device().await;
+    let next = worker::connect_viewer(&server(), &next_identity, &next_id, &host_id).await;
+    assert!(next.is_ok(), "the slot was not freed after the host's session ended: {:?}", next.err());
+    let again = tokio::time::timeout(Duration::from_secs(10), host.next_session()).await;
+    assert!(again.is_ok_and(|s| s.is_some()), "the host did not get the next viewer");
+    viewer_task.abort();
 }
 
 /// This PC's LAN address (what the OS routes from), so sockets can reach the

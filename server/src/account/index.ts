@@ -22,8 +22,8 @@ import {
   toBlob,
   verifyTotp,
 } from "./crypto";
-import type { GuardAnswer } from "./guard";
-import { DEFAULT_KDF, kdfAcceptable, parse, type AccountErrorCode, type ActivityKind, type KdfParams } from "./protocol";
+import type { Reservation } from "./guard";
+import { DEFAULT_KDF, parse, type AccountErrorCode, type ActivityKind, type KdfParams } from "./protocol";
 
 export interface AccountEnv extends LimitEnv {
   DB: D1Database;
@@ -144,6 +144,15 @@ export async function handleAccount(request: Request, env: AccountEnv, path: str
   }
 }
 
+/** New and recovered accounts use exactly the default settings, so a real
+ * account's prelogin answer looks like a made-up one (review finding 7). */
+function requireDefaultKdf(k: KdfParams) {
+  const d = DEFAULT_KDF;
+  if (k.algorithm !== d.algorithm || k.memory_kib !== d.memory_kib || k.iterations !== d.iterations || k.parallelism !== d.parallelism) {
+    throw new Refusal("bad_request", "use the default password stretching settings");
+  }
+}
+
 async function jsonBody(request: Request): Promise<unknown> {
   const text = await request.text();
   if (text.length > 8192) throw new ProtocolError("body too large");
@@ -178,6 +187,32 @@ class Accounts {
     return hmacSha256(this.pepper, `recovery\n${normalizeRecoveryCode(code)}`);
   }
 
+  /** TOTP secrets are stored sealed (AES-GCM under a key derived from the
+   * pepper), so a copy of the database does not hand out second factors
+   * (review finding 9). */
+  private async totpKey() {
+    const raw = await hmacSha256(this.pepper, "totp-secret-at-rest-v1");
+    return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+
+  private async sealSecret(secret: Uint8Array): Promise<Uint8Array> {
+    const iv = randomBytes(12);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await this.totpKey(), secret));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv);
+    out.set(ct, 12);
+    return out;
+  }
+
+  private async openSecret(stored: AccountRow["totp_secret"]): Promise<Uint8Array | null> {
+    const b = blob(stored);
+    if (!b) return null;
+    // A 20-byte value is a secret stored before sealing (none outside tests).
+    if (b.length === 20) return b;
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(0, 12) }, await this.totpKey(), b.slice(12));
+    return new Uint8Array(pt);
+  }
+
   private guard(email: string) {
     return this.env.ACCOUNT_GUARD.getByName(email);
   }
@@ -210,17 +245,24 @@ class Accounts {
     return this.byId(link.account_id);
   }
 
-  private async checkGuard(email: string): Promise<void> {
-    const g: GuardAnswer = await this.guard(email).check(this.now);
-    if (!g.allowed) throw new Refusal("locked", "too many attempts; try again later", g.retryAfterMs);
+  /** Reserves an attempt (counted as a failure until it succeeds), or refuses. */
+  private async reserve(email: string): Promise<Reservation> {
+    const r = await this.guard(email).attempt(this.now);
+    if (!r.allowed) throw new Refusal("locked", "too many attempts; try again later", r.retryAfterMs);
+    return r;
   }
 
-  /** Counts a failure, logs it, and returns the refusal to send. */
-  private async failed(email: string, account: AccountRow | null, deviceId: string, code: AccountErrorCode, reason: string) {
-    const r = await this.guard(email).fail(this.now);
+  /** Logs a failed attempt (already counted) and returns the refusal to send. */
+  private async failed(r: Reservation, account: AccountRow | null, deviceId: string, code: AccountErrorCode, reason: string) {
     if (account) {
       await this.log(account.id, "sign_in_failed", deviceId, reason);
       if (r.locked) await this.log(account.id, "locked", deviceId, `${r.failures} failures`);
+    } else {
+      // Comparable work for an unknown email, so the time taken says less
+      // about whether the account exists (review finding 7; reduced, not
+      // removed: D1 latency varies).
+      await this.db.prepare("SELECT count(*) FROM account_activity WHERE account_id = ?").bind("acc_0000000000000000").first();
+      if (r.locked) await this.db.prepare("SELECT 1").first();
     }
     if (r.locked) return new Refusal("locked", "too many attempts; try again later", r.retryAfterMs);
     return new Refusal(code, code === "invalid_credentials" ? "email or password is wrong" : "the code is wrong or already used");
@@ -272,7 +314,7 @@ class Accounts {
   }
 
   async signup(deviceId: string, req: ReturnType<typeof parse.signup>) {
-    if (!kdfAcceptable(req.kdf)) throw new Refusal("bad_request", "password stretching settings are too weak or too heavy");
+    requireDefaultKdf(req.kdf);
     const linked = await this.db.prepare("SELECT 1 FROM account_devices WHERE device_id = ?").bind(deviceId).first();
     if (linked) throw new Refusal("bad_request", "this device is signed in to another account; sign out of it first");
     const id = `acc_${hexOf(randomBytes(8))}`;
@@ -296,25 +338,38 @@ class Accounts {
   }
 
   async login(deviceId: string, req: ReturnType<typeof parse.login>) {
-    await this.checkGuard(req.email);
+    const r = await this.reserve(req.email);
     const row = await this.byEmail(req.email);
     // Compare even for an unknown email, so both take the same time.
     const want = row ? blob(row.verifier)! : randomBytes(32);
     const ok = sameBytes(await this.verifier(req.authKey), want) && row !== null;
-    if (!ok || !row) throw await this.failed(req.email, row, deviceId, "invalid_credentials", "wrong password");
+    if (!ok || !row) throw await this.failed(r, row, deviceId, "invalid_credentials", "wrong password");
 
-    const totp = blob(row.totp_secret);
+    const totp = await this.openSecret(row.totp_secret);
     if (totp) {
       const f = req.secondFactor;
-      if (!f) throw new Refusal("second_factor_required", "enter the code from your authenticator app");
+      if (!f) {
+        // The password was right: not a guess, so give the attempt back.
+        await this.guard(req.email).release(r);
+        throw new Refusal("second_factor_required", "enter the code from your authenticator app");
+      }
       if (f.kind === "totp") {
         const step = await verifyTotp(totp, f.code, this.now, row.totp_last_step);
-        if (step === null) throw await this.failed(req.email, row, deviceId, "invalid_second_factor", "wrong two-factor code");
-        await this.db.prepare("UPDATE accounts SET totp_last_step = ? WHERE id = ?").bind(step, row.id).run();
+        // Claim the step atomically: two parallel requests cannot both use
+        // one code (review finding 3).
+        const claimed =
+          step !== null &&
+          (
+            await this.db
+              .prepare("UPDATE accounts SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)")
+              .bind(step, row.id, step)
+              .run()
+          ).meta.changes === 1;
+        if (!claimed) throw await this.failed(r, row, deviceId, "invalid_second_factor", "wrong two-factor code");
       } else if (await this.useRecoveryCode(row.id, f.code)) {
         await this.log(row.id, "recovery_code_used", deviceId, "in place of a two-factor code");
       } else {
-        throw await this.failed(req.email, row, deviceId, "invalid_second_factor", "wrong recovery code");
+        throw await this.failed(r, row, deviceId, "invalid_second_factor", "wrong recovery code");
       }
     }
     await this.guard(req.email).succeed();
@@ -324,11 +379,11 @@ class Accounts {
   }
 
   async recover(deviceId: string, req: ReturnType<typeof parse.recover>) {
-    if (!kdfAcceptable(req.kdf)) throw new Refusal("bad_request", "password stretching settings are too weak or too heavy");
-    await this.checkGuard(req.email);
+    requireDefaultKdf(req.kdf);
+    const r = await this.reserve(req.email);
     const row = await this.byEmail(req.email);
     if (!row || !(await this.useRecoveryCode(row.id, req.recoveryCode))) {
-      throw await this.failed(req.email, row, deviceId, "invalid_credentials", "wrong recovery code");
+      throw await this.failed(r, row, deviceId, "invalid_credentials", "wrong recovery code");
     }
     await this.db
       .prepare("UPDATE accounts SET salt = ?, kdf = ?, verifier = ? WHERE id = ?")
@@ -396,14 +451,14 @@ class Accounts {
   async totpSetup(row: AccountRow) {
     if (row.totp_secret !== null) throw new Refusal("bad_request", "two-factor is already on; turn it off first");
     const secret = randomBytes(20);
-    await this.db.prepare("UPDATE accounts SET totp_pending = ? WHERE id = ?").bind(toBlob(secret), row.id).run();
+    await this.db.prepare("UPDATE accounts SET totp_pending = ? WHERE id = ?").bind(toBlob(await this.sealSecret(secret)), row.id).run();
     const s = base32(secret);
     const label = encodeURIComponent(`ADdesk:${row.email}`).replace("%3A", ":");
     return { secret: s, otpauth_uri: `otpauth://totp/${label}?secret=${s}&issuer=ADdesk` };
   }
 
   async totpConfirm(row: AccountRow, me: string, code: string) {
-    const pending = blob(row.totp_pending);
+    const pending = await this.openSecret(row.totp_pending);
     if (!pending) throw new Refusal("bad_request", "start two-factor set-up first");
     const step = await verifyTotp(pending, code, this.now, null);
     if (step === null) throw new Refusal("invalid_second_factor", "the code is wrong; check the authenticator app's clock");
@@ -416,7 +471,7 @@ class Accounts {
   }
 
   async totpDisable(row: AccountRow, me: string, code: string) {
-    const secret = blob(row.totp_secret);
+    const secret = await this.openSecret(row.totp_secret);
     if (!secret) throw new Refusal("bad_request", "two-factor is not on");
     const step = await verifyTotp(secret, code, this.now, row.totp_last_step);
     if (step === null) throw new Refusal("invalid_second_factor", "the code is wrong or already used");

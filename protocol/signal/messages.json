@@ -90,6 +90,12 @@
       }
     }
   },
+  "end_session": {
+    "as": "client",
+    "json": {
+      "type": "end_session"
+    }
+  },
   "challenge": {
     "as": "server",
     "json": {

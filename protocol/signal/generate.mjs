@@ -44,6 +44,7 @@ const messages = {
   },
   relay_end_of_candidates: { as: "client", json: relay({ kind: "end_of_candidates" }) },
   relay_pake: { as: "client", json: relay({ kind: "pake", message: b64([0xff, 0x00, 0x10, 0x20, 0xfb]) }) },
+  end_session: { as: "client", json: { type: "end_session" } },
   challenge: { as: "server", json: { type: "challenge", version: 1, nonce: b64(seq(32, 0)) } },
   welcome: { as: "server", json: { type: "welcome" } },
   peer_joined: {

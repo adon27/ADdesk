@@ -535,6 +535,8 @@ pub async fn run_host_session(
     let expected_peer = signal.peer.clone();
     let mut peer_verified = false;
     let mut identity_error: Option<String> = None;
+    // The verified viewer's key: password attempts are limited per key.
+    let mut viewer_key = [0u8; 32];
     // When the connection dropped (the viewer may be switching networks),
     // and when anything last arrived (for SILENCE).
     let mut disconnected_since: Option<Instant> = None;
@@ -565,7 +567,22 @@ pub async fn run_host_session(
                             },
                         );
                         if let Some(proof) = identity_proof(&mut rtc, true, &handles.identity) {
-                            send_control(&mut rtc, control_cid, &proof);
+                            #[cfg(test)]
+                            let skip_proof = handles.auth.say_ok_at_once;
+                            #[cfg(not(test))]
+                            let skip_proof = false;
+                            if !skip_proof {
+                                send_control(&mut rtc, control_cid, &proof);
+                            }
+                        }
+                        // Test-only: a lying host that skips every check and
+                        // says "accepted" straight away (review finding 1).
+                        #[cfg(test)]
+                        if handles.auth.say_ok_at_once {
+                            authed = true;
+                            send_control(&mut rtc, control_cid, &ControlMessage::AuthOk);
+                            send_control(&mut rtc, control_cid, &ControlMessage::ScreenInfo { width: screen_size.0, height: screen_size.1 });
+                            let _ = handles.force_keyframe_tx.send(());
                         }
                     }
                     Event::ChannelData(d) if d.id == control_cid => {
@@ -591,6 +608,7 @@ pub async fn run_host_session(
                                 match checked {
                                     Ok(p) => {
                                         peer_verified = true;
+                                        viewer_key = p.public_key;
                                         tracing::info!("host: viewer identity verified; safety number {}", p.safety_number);
                                     }
                                     Err(why) => {
@@ -608,9 +626,7 @@ pub async fn run_host_session(
                             }
                             ControlMessage::PakeStart { msg } if !authed && host_pake.is_none() => {
                                 let now = Instant::now();
-                                let mut limiter = handles.auth.limiter.lock().unwrap();
-                                if let Err(wait) = limiter.check(now) {
-                                    drop(limiter);
+                                if let Err(wait) = handles.auth.check_attempt(&viewer_key, now) {
                                     tracing::info!("host: password attempt refused; next allowed in {wait:?}");
                                     handles.auth.report(AuthEvent::Refused { retry_after: wait });
                                     let refused = ControlMessage::AuthFailed { retry_after_ms: millis(wait) };
@@ -619,8 +635,7 @@ pub async fn run_host_session(
                                     continue;
                                 }
                                 // Counted now: the reply lets the viewer test one guess.
-                                let (failures, retry_after) = limiter.record_failure(now);
-                                drop(limiter);
+                                let (failures, retry_after) = handles.auth.count_attempt(&viewer_key, now);
                                 let attempt =
                                     PendingAttempt { auth: handles.auth.clone(), failures, retry_after, resolved: false };
                                 let reply = session_fingerprints(&mut rtc, true)
@@ -647,7 +662,7 @@ pub async fn run_host_session(
                                 match pake.verify(&confirm) {
                                     Ok(()) => {
                                         attempt.resolved = true;
-                                        handles.auth.limiter.lock().unwrap().record_success();
+                                        handles.auth.clear_attempts(&viewer_key);
                                         handles.auth.report(AuthEvent::Accepted);
                                         authed = true;
                                         tracing::info!("host: password check passed; session starting");
@@ -966,6 +981,8 @@ pub async fn run_viewer(
     // its password-check reply is accepted.
     let expected_peer = signal.peer.clone();
     let mut peer_verified = false;
+    // This viewer sent its PakeConfirm: only then can a real AuthOk come.
+    let mut confirm_sent = false;
 
     // Surviving a network switch: the restart offer waiting for its answer
     // (with when it was sent), when the connection dropped, and a restart to
@@ -1041,6 +1058,10 @@ pub async fn run_viewer(
                         let _ = handles.video_tx.send(d.data.to_vec());
                     }
                     Event::ChannelData(d) => {
+                        // Only the control channel carries control messages.
+                        if Some(d.id) != control_cid {
+                            continue;
+                        }
                         let Ok(msg) = wire::decode::<ControlMessage>(&d.data) else {
                             continue;
                         };
@@ -1088,6 +1109,7 @@ pub async fn run_viewer(
                                     Ok(confirm) => {
                                         if let Some(cid) = control_cid {
                                             send_control(&mut rtc, cid, &ControlMessage::PakeConfirm { confirm });
+                                            confirm_sent = true;
                                         }
                                     }
                                     Err(e) => {
@@ -1106,8 +1128,19 @@ pub async fn run_viewer(
                                 }
                             }
                             ControlMessage::AuthOk if !authed => {
-                                authed = true;
-                                tracing::info!("viewer: password accepted");
+                                // Only after the host proved its identity and this
+                                // viewer completed the password check. A host that
+                                // just says "accepted" is refused (review finding 1).
+                                if peer_verified && confirm_sent && viewer_pake.is_none() {
+                                    authed = true;
+                                    tracing::info!("viewer: password accepted");
+                                } else {
+                                    if let Some(cid) = control_cid {
+                                        send_control(&mut rtc, cid, &ControlMessage::Bye);
+                                    }
+                                    let why = "the host claimed the password check passed without doing it".to_string();
+                                    closing = Some((Instant::now() + LINGER, TransportError::Identity(why)));
+                                }
                             }
                             ControlMessage::AuthFailed { retry_after_ms } => {
                                 let retry_after = std::time::Duration::from_millis(retry_after_ms as u64);
@@ -1572,7 +1605,7 @@ mod tests {
         let auth = HostAuth::new(TEST_PASSWORD);
         {
             let mut l = auth.limiter.lock().unwrap();
-            for _ in 0..crate::auth::LOCK_AFTER {
+            for _ in 0..crate::auth::GLOBAL_LOCK_AFTER {
                 l.record_failure(Instant::now());
             }
         }
@@ -1707,6 +1740,7 @@ mod tests {
         viewer_expects: Option<[u8; 32]>,
         viewer_check: PeerCheck,
         limit: Duration,
+        lying_host: bool,
     ) -> IdentityOutcome {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let (host_link, mut viewer_link) = SignalLink::pair();
@@ -1734,7 +1768,11 @@ mod tests {
                 control_in_tx: mpsc::unbounded_channel().0,
                 estimate_tx,
                 max_bitrate_bps: 2_000_000,
-                auth: HostAuth::new(TEST_PASSWORD),
+                auth: {
+                    let mut a = HostAuth::new(TEST_PASSWORD);
+                    a.say_ok_at_once = lying_host;
+                    a
+                },
                 identity: host_key,
                 peer_check: Arc::new(move |p| {
                     hs.lock().unwrap().push(p.clone());
@@ -1794,7 +1832,7 @@ mod tests {
     async fn both_ends_verify_each_other_and_see_the_same_safety_number() {
         let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
         let expected = host_key.public_key();
-        let o = identity_session(host_key, Some(expected), crate::auth::accept_any_peer(), Duration::from_secs(4)).await;
+        let o = identity_session(host_key, Some(expected), crate::auth::accept_any_peer(), Duration::from_secs(4), false).await;
         assert_eq!(o.host_saw.len(), 1, "host's check ran {} times", o.host_saw.len());
         assert_eq!(o.viewer_saw.len(), 1, "viewer's check ran {} times", o.viewer_saw.len());
         assert_eq!(o.viewer_saw[0].public_key, expected, "the viewer saw another key");
@@ -1808,7 +1846,7 @@ mod tests {
         // The server (say, a dishonest one) announced a different key.
         let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
         let announced = crate::identity::DeviceIdentity::ephemeral().unwrap().public_key();
-        let o = identity_session(host_key, Some(announced), crate::auth::accept_any_peer(), Duration::from_secs(4)).await;
+        let o = identity_session(host_key, Some(announced), crate::auth::accept_any_peer(), Duration::from_secs(4), false).await;
         assert!(o.viewer_saw.is_empty(), "the viewer's app was asked about a peer that failed");
         assert!(matches!(o.viewer, Some(Err(TransportError::Identity(_)))), "viewer: {:?}", o.viewer);
         assert_eq!((o.videos, o.inputs), (0, 0), "something crossed");
@@ -1816,11 +1854,25 @@ mod tests {
         assert!(o.host.as_ref().is_some_and(|r| r.is_err()), "host: {:?}", o.host);
     }
 
+    /// Review finding 1: a host (or someone posing as one) that skips the
+    /// identity proof and the password check and just says "accepted".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_claims_acceptance_without_the_checks_is_refused() {
+        let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
+        let o = identity_session(host_key, None, crate::auth::accept_any_peer(), Duration::from_secs(4), true).await;
+        match &o.viewer {
+            Some(Err(TransportError::Identity(why))) => assert!(why.contains("without doing it"), "{why}"),
+            other => panic!("viewer accepted a lying host: {other:?}"),
+        }
+        assert_eq!(o.videos, 0, "the viewer showed a picture from a host that skipped the checks");
+        assert_eq!(o.inputs, 0, "the viewer sent input to a host that skipped the checks");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_app_can_refuse_a_verified_peer() {
         let host_key = Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap());
         let refuse: PeerCheck = Arc::new(|_| Err("this device's key has changed since you last connected".into()));
-        let o = identity_session(host_key, None, refuse, Duration::from_secs(4)).await;
+        let o = identity_session(host_key, None, refuse, Duration::from_secs(4), false).await;
         match &o.viewer {
             Some(Err(TransportError::Identity(why))) => assert!(why.contains("key has changed"), "{why}"),
             other => panic!("viewer: {other:?}"),

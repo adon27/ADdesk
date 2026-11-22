@@ -67,10 +67,18 @@ impl AccountClientError {
 /// range, so a server cannot ask for a weak hash (making a stolen database
 /// easy to crack) or an enormous one (freezing this device).
 pub fn stretch_password(password: &str, salt: &[u8; 16], kdf: &KdfParams) -> Result<[u8; 32], AccountClientError> {
-    use argon2::{Algorithm, Argon2, Params, Version};
-    if !kdf.is_acceptable() {
-        return Err(AccountClientError::Kdf(format!("refusing unsafe settings {kdf:?}")));
+    // No weaker than what this client itself uses for new accounts: a server
+    // must not be able to make guessing the password cheaper (review finding 9).
+    let d = KdfParams::DEFAULT;
+    if !kdf.is_acceptable() || kdf.memory_kib < d.memory_kib || kdf.iterations < d.iterations {
+        return Err(AccountClientError::Kdf(format!("refusing settings weaker than the default {kdf:?}")));
     }
+    argon2id(password, salt, kdf)
+}
+
+/// Argon2id itself, without the policy check.
+fn argon2id(password: &str, salt: &[u8; 16], kdf: &KdfParams) -> Result<[u8; 32], AccountClientError> {
+    use argon2::{Algorithm, Argon2, Params, Version};
     let params = Params::new(kdf.memory_kib, kdf.iterations, kdf.parallelism, Some(32))
         .map_err(|e| AccountClientError::Kdf(e.to_string()))?;
     let mut out = Zeroizing::new([0u8; 32]);
@@ -302,10 +310,10 @@ mod tests {
         // inside the accepted range.
         let kdf = KdfParams { memory_kib: 19_456, iterations: 2, ..KdfParams::DEFAULT };
         let salt = [7u8; 16];
-        let a = stretch_password("correct horse", &salt, &kdf).unwrap();
-        assert_eq!(a, stretch_password("correct horse", &salt, &kdf).unwrap());
-        assert_ne!(a, stretch_password("correct horsf", &salt, &kdf).unwrap());
-        assert_ne!(a, stretch_password("correct horse", &[8u8; 16], &kdf).unwrap());
+        let a = argon2id("correct horse", &salt, &kdf).unwrap();
+        assert_eq!(a, argon2id("correct horse", &salt, &kdf).unwrap());
+        assert_ne!(a, argon2id("correct horsf", &salt, &kdf).unwrap());
+        assert_ne!(a, argon2id("correct horse", &[8u8; 16], &kdf).unwrap());
         assert_ne!(a, [0u8; 32]);
     }
 
@@ -316,7 +324,7 @@ mod tests {
         // crypto.argon2Sync (OpenSSL's implementation), an independent reference.
         const REFERENCE_VECTOR: &str = "2b5dc4054886ec957ef59c73b661c54dd6fb274590b278f657c6d96aac8fa6d1";
         let kdf = KdfParams { memory_kib: 19_456, iterations: 2, ..KdfParams::DEFAULT };
-        let out = stretch_password("password", b"somesaltsomesalt", &kdf).unwrap();
+        let out = argon2id("password", b"somesaltsomesalt", &kdf).unwrap();
         let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, REFERENCE_VECTOR, "Argon2id output differs from the reference");
     }
@@ -327,6 +335,10 @@ mod tests {
         let huge = KdfParams { memory_kib: 8 * 1024 * 1024, ..KdfParams::DEFAULT };
         assert!(matches!(stretch_password("x", &[0; 16], &weak), Err(AccountClientError::Kdf(_))));
         assert!(matches!(stretch_password("x", &[0; 16], &huge), Err(AccountClientError::Kdf(_))));
+        // Inside the protocol's range but weaker than the default: refused too.
+        let cheaper = KdfParams { memory_kib: 19_456, iterations: 2, ..KdfParams::DEFAULT };
+        assert!(cheaper.is_acceptable());
+        assert!(matches!(stretch_password("x", &[0; 16], &cheaper), Err(AccountClientError::Kdf(_))));
     }
 
     #[test]

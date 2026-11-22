@@ -193,6 +193,29 @@ describe("sessions", () => {
     expect((await viewer.whenClosed()).code).toBe(1000);
   });
 
+  it("frees the viewer slot when the host ends the session (review finding 5)", async () => {
+    const { host, viewer, hostDevice } = await session();
+    // A viewer that would otherwise hold the slot for ever.
+    const blocked = await connect(await newDevice(), "viewer", hostDevice.id);
+    expectType(await blocked.nextJson(), "error", "busy");
+    host.send({ type: "end_session" });
+    expectType(await viewer.nextJson(), "peer_left");
+    expect((await viewer.whenClosed()).code).toBe(1000);
+    // The host stays online; the next viewer gets in.
+    expect(host.closed).toBeNull();
+    const next = await connect(await newDevice(), "viewer", hostDevice.id);
+    expectType(await next.nextJson(), "welcome");
+    expectType(await next.nextJson(), "peer_joined");
+    expectType(await host.nextJson(), "peer_joined");
+  });
+
+  it("refuses end_session from a viewer", async () => {
+    const { host, viewer } = await session();
+    viewer.send({ type: "end_session" });
+    expectType(await viewer.nextJson(), "error", "bad_request");
+    expectType(await host.nextJson(), "peer_left");
+  });
+
   it("lets a host's new connection replace its old one", async () => {
     const d = await newDevice();
     const old = await connect(d, "host");

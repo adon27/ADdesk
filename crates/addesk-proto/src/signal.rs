@@ -153,6 +153,9 @@ pub enum ClientMessage {
     },
     /// A message for the other end of the session.
     Relay { payload: PeerMessage },
+    /// Host only: its session with the current viewer is over. The server
+    /// tells the viewer (`peer_left`) and frees the slot for the next one.
+    EndSession,
 }
 
 /// Messages from the server to a device over the WebSocket.
@@ -395,6 +398,7 @@ mod tests {
             }),
         );
         m.insert("relay_end_of_candidates", relay(PeerMessage::EndOfCandidates));
+        m.insert("end_session", Client(ClientMessage::EndSession));
         m.insert("relay_pake", relay(PeerMessage::Pake { message: vec![0xff, 0x00, 0x10, 0x20, 0xfb] }));
         m.insert("challenge", Server(ServerMessage::Challenge { version: SIGNAL_VERSION, nonce: seq(0) }));
         m.insert("welcome", Server(ServerMessage::Welcome));
