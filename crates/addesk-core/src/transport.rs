@@ -817,7 +817,8 @@ pub async fn run_host_session(
                                     closing = Some(now + LINGER);
                                     continue;
                                 }
-                                let (failures, retry_after) = handles.auth.count_attempt(&viewer_key, now);
+                                // The shared limit counts it only if refused (below).
+                                let (failures, retry_after) = handles.auth.count_login_attempt(&viewer_key, now);
                                 let attempt =
                                     PendingAttempt { auth: handles.auth.clone(), failures, retry_after, resolved: false };
                                 tracing::info!("host: login to account {user:?}; checking");
@@ -983,7 +984,8 @@ pub async fn run_host_session(
         if login_deadline.is_some_and(|t| now >= t) && closing.is_none() {
             tracing::warn!("host: the login was not answered within {LOGIN_TIMEOUT:?}");
             let (_, attempt, _) = login_wait.take().expect("checked");
-            send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(attempt.retry_after) });
+            let wait = attempt.retry_after.max(handles.auth.record_shared_failure(now));
+            send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(wait) });
             closing = Some(now + LINGER);
             continue;
         }
@@ -1069,7 +1071,8 @@ pub async fn run_host_session(
                     }
                     _ => {
                         tracing::info!("host: login refused");
-                        send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(attempt.retry_after) });
+                        let wait = attempt.retry_after.max(handles.auth.record_shared_failure(Instant::now()));
+                        send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(wait) });
                         closing = Some(Instant::now() + LINGER);
                         drop(attempt); // reports the failure
                     }
@@ -2072,14 +2075,19 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
             });
-            let _ = tx.send(Some(SessionPipeline {
+            let pipeline = SessionPipeline {
                 video_rx,
                 force_keyframe_tx: fk_tx,
                 input_tx: mpsc::unbounded_channel().0,
                 estimate_tx,
                 control_out_rx: mpsc::unbounded_channel().1,
                 screen_size: (w, h),
-            }));
+            };
+            // A real check (PAM) and desktop start take a while.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let _ = tx.send(Some(pipeline));
+            });
             rx
         })
     }
@@ -2098,18 +2106,30 @@ mod tests {
     /// `login` makes the viewer ask for an own session. `lying_host` skips
     /// its identity proof and says "accepted" at once.
     async fn login_session(
-        (host_link, viewer_link): (SignalLink, SignalLink),
+        links: (SignalLink, SignalLink),
         broker: Option<LoginHandler>,
         login: Option<(&str, &str)>,
         lying_host: bool,
+        run_for: Duration,
+    ) -> LoginOutcome {
+        let mut auth = HostAuth::new("correct-horse");
+        auth.say_ok_at_once = lying_host;
+        login_session_with(links, auth, broker, login, run_for).await
+    }
+
+    /// [`login_session`] with the host's attempt limits given (a broker
+    /// shares one set across all its viewers).
+    async fn login_session_with(
+        (host_link, viewer_link): (SignalLink, SignalLink),
+        auth: HostAuth,
+        broker: Option<LoginHandler>,
+        login: Option<(&str, &str)>,
         run_for: Duration,
     ) -> LoginOutcome {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let (_video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
         let (heard_tx, mut heard_rx) = mpsc::unbounded_channel::<ControlMessage>();
         let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
-        let mut auth = HostAuth::new("correct-horse");
-        auth.say_ok_at_once = lying_host;
         let host = tokio::spawn(run_host(
             host_link,
             ip,
@@ -2214,12 +2234,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn refused_logins_still_count_against_the_shared_limit() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broker = test_broker(calls.clone());
+        let auth = HostAuth::new("unused");
+        let wrong = login_session_with(SignalLink::pair(), auth.clone(), Some(broker.clone()), Some(("alice", "guess")), Duration::from_secs(10)).await;
+        assert!(matches!(wrong.viewer, Err(TransportError::LoginFailed { .. })), "{:?}", wrong.viewer);
+        assert_eq!(auth.limiter.lock().unwrap().failures(), 1, "the refusal was not counted against the shared limit");
+        // Another device straight after: held off by the shared delay, unchecked.
+        let next = login_session_with(SignalLink::pair(), auth, Some(broker), Some(("bob", "right")), Duration::from_secs(10)).await;
+        assert!(matches!(next.viewer, Err(TransportError::LoginFailed { .. })), "{:?}", next.viewer);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the held-off login reached the broker");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn two_viewers_at_once_each_get_only_their_own_desktop() {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let broker = test_broker(calls.clone());
-        let a = login_session(SignalLink::pair(), Some(broker.clone()), Some(("alice", "right")), false, Duration::from_secs(5));
-        let b = login_session(SignalLink::pair(), Some(broker), Some(("bob", "right")), false, Duration::from_secs(5));
+        // One set of attempt limits for both, as on a real broker: people
+        // logging in at the same moment must not hold each other up.
+        let auth = HostAuth::new("unused");
+        let a = login_session_with(SignalLink::pair(), auth.clone(), Some(broker.clone()), Some(("alice", "right")), Duration::from_secs(5));
+        let b = login_session_with(SignalLink::pair(), auth, Some(broker), Some(("bob", "right")), Duration::from_secs(5));
         let (a, b) = tokio::join!(a, b);
+        assert!(a.viewer.is_ok() && b.viewer.is_ok(), "{:?} / {:?}", a.viewer.err(), b.viewer.err());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!((a.screen, b.screen), (Some((320, 240)), Some((160, 128))));
         assert!(a.videos > 0 && b.videos > 0, "both pictures flow ({} and {})", a.videos, b.videos);

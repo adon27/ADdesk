@@ -18,15 +18,19 @@ pub fn ui_snapshot(screen: &str, path: &str) -> Result<(), Box<dyn std::error::E
     };
     type Shot = Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, slint::PlatformError>;
     let snapshot: Box<dyn Fn() -> Shot> = match screen {
-        "home" | "password" => {
+        "home" | "password" | "login" => {
             let w = HomeWindow::new()?;
             w.set_my_id("482 913 067".into());
             w.set_password("k7m2 p9xq".into());
             w.set_host_state("ok".into());
             w.set_host_status("Online. Anyone with your ID and this password can connect.".into());
             w.set_recent(recent());
-            if screen == "password" {
+            if screen != "home" {
                 w.set_prompt_id("731 204 558".into());
+                w.set_own_session(screen == "login");
+                if screen == "login" {
+                    w.set_prompt_account("alice".into());
+                }
                 w.set_prompt_open(true);
             }
             w.window().set_size(slint::LogicalSize::new(1180.0, 760.0));
@@ -371,15 +375,13 @@ pub fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     }
     let sessions: Rc<RefCell<Vec<(u64, MainWindow)>>> = Rc::new(RefCell::new(Vec::new()));
     let next_session = Rc::new(std::cell::Cell::new(0u64));
-    {
+    // Opens a session window: the shared screen with a password, or (phase
+    // 6) an own session with an account login.
+    let open: Rc<dyn Fn(String, String, Option<addesk_core::transport::Login>)> = {
         let home_w = home.as_weak();
         let sessions = sessions.clone();
-        home.on_password_entered(move |id, password| {
+        Rc::new(move |id: String, password: String, login: Option<addesk_core::transport::Login>| {
             let Some(home) = home_w.upgrade() else { return };
-            if password.trim().is_empty() {
-                home.set_prompt_error("Type the password shown on the other device.".into());
-                return;
-            }
             home.set_prompt_error("".into());
             home.set_prompt_open(false);
             let Ok(target) = crate::connect::Target::parse(&id) else { return };
@@ -400,10 +402,38 @@ pub fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }) as Rc<dyn Fn()>
             };
-            match crate::open_session(target, password.to_string(), None, on_close) {
+            match crate::open_session(target, password, login, on_close) {
                 Ok(w) => sessions.borrow_mut().push((n, w)),
                 Err(e) => home.set_connect_error(format!("Could not open the session: {e}").into()),
             }
+        })
+    };
+    {
+        let home_w = home.as_weak();
+        let open = open.clone();
+        home.on_password_entered(move |id, password| {
+            let Some(home) = home_w.upgrade() else { return };
+            if password.trim().is_empty() {
+                home.set_prompt_error("Type the password shown on the other device.".into());
+                return;
+            }
+            open(id.to_string(), password.to_string(), None);
+        });
+    }
+    {
+        let home_w = home.as_weak();
+        home.on_login_entered(move |id, account, password| {
+            let Some(home) = home_w.upgrade() else { return };
+            let account = account.trim().to_string();
+            if account.is_empty() || password.is_empty() {
+                home.set_prompt_error("Type the account name and its password.".into());
+                return;
+            }
+            // The account password is for that device only: kept just for the
+            // login, then wiped.
+            let login = addesk_core::transport::Login { user: account, password: zeroize::Zeroizing::new(password.to_string()) };
+            home.set_prompt_account("".into());
+            open(id.to_string(), String::new(), Some(login));
         });
     }
 

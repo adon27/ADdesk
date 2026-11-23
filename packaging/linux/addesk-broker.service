@@ -1,0 +1,21 @@
+# ADdesk session broker: own desktops for accounts on this machine (phase 6).
+# Install as /etc/systemd/system/addesk-broker.service, then:
+#   systemctl daemon-reload && systemctl enable --now addesk-broker
+# See docs/linux.md ("Own sessions") for the PAM file and the group.
+[Unit]
+Description=ADdesk session broker (own sessions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The AppImage (or the extracted binary). --appimage-extract-and-run avoids
+# needing FUSE for root.
+ExecStart=/opt/addesk/ADdesk-0.0.1-x86_64.AppImage --appimage-extract-and-run broker
+Restart=on-failure
+RestartSec=5
+# Stopping the broker stops every remote desktop it started (their X
+# servers are in this unit's control group).
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

@@ -39,6 +39,17 @@ export component HomeWindow inherits Window {
 
     callback connect(string);           // the typed ID; Rust checks it
     callback password-entered(string, string); // id, password
+    // Phase 6: own session instead of the shared screen, with the account.
+    in-out property <bool> own-session: false;
+    in-out property <string> prompt-account: "";
+    callback login-entered(string, string, string); // id, account, password
+    function submit-prompt(password: string) {
+        if (root.own-session) {
+            root.login-entered(root.prompt-id, root.prompt-account, password);
+        } else {
+            root.password-entered(root.prompt-id, password);
+        }
+    }
     callback new-password();
     callback copy-id();
 
@@ -335,24 +346,51 @@ export component HomeWindow inherits Window {
                     }
                     VerticalLayout {
                         alignment: center;
-                        Text { text: "Enter the password"; font-size: 20px; font-weight: 600; color: Theme.text; }
+                        Text { text: root.own-session ? "Log in to your account" : "Enter the password"; font-size: 20px; font-weight: 600; color: Theme.text; }
                         Text { text: root.prompt-id; font-size: 13px; color: Theme.text-muted; }
                     }
                 }
+                // Phase 6: the two ways to connect.
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    PillButton {
+                        text: "Shared screen";
+                        kind: root.own-session ? "quiet" : "tonal";
+                        pill-height: 36px;
+                        clicked => { root.own-session = false; }
+                    }
+                    PillButton {
+                        text: "Own session";
+                        kind: root.own-session ? "tonal" : "quiet";
+                        pill-height: 36px;
+                        clicked => { root.own-session = true; }
+                    }
+                }
                 Text {
-                    text: "Type the one-time password shown on the other device. It is checked by the two devices only; the ADdesk server never sees it.";
+                    text: root.own-session
+                        ? "Log in with your own account on that device and get your own desktop, while anyone there keeps theirs. The device must run the ADdesk session broker."
+                        : "Type the one-time password shown on the other device. It is checked by the two devices only; the ADdesk server never sees it.";
                     font-size: Theme.body;
                     color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
+                if root.own-session: account := Field {
+                    placeholder: "Account name";
+                    label: "Account on that device";
+                    font-size: 16px;
+                    field-height: 44px;
+                    text <=> root.prompt-account;
+                    init => { self.focus-field(); }
+                }
                 pw := Field {
                     placeholder: "Password";
-                    label: "Password";
+                    label: root.own-session ? "Password for that account" : "Password";
                     password: true;
                     font-size: 16px;
                     field-height: 44px;
-                    accepted => { root.password-entered(root.prompt-id, self.text); self.text = ""; }
-                    init => { self.focus-field(); }
+                    accepted => { root.submit-prompt(self.text); self.text = ""; }
+                    init => { if (!root.own-session) { self.focus-field(); } }
                 }
                 if root.prompt-error != "": Text {
                     text: root.prompt-error;
@@ -371,7 +409,7 @@ export component HomeWindow inherits Window {
                     PillButton {
                         text: "Connect";
                         kind: "primary";
-                        clicked => { root.password-entered(root.prompt-id, pw.text); pw.text = ""; }
+                        clicked => { root.submit-prompt(pw.text); pw.text = ""; }
                     }
                 }
             }

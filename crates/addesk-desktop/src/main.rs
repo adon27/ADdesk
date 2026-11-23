@@ -108,7 +108,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let args: Vec<String> = std::env::args().collect();
             match (args.get(2), args.get(3)) {
                 (Some(screen), Some(path)) => app::ui_snapshot(screen, path),
-                _ => Err("usage: addesk-desktop ui-snapshot <home|password|session|ended|request|bar> <file.png>".into()),
+                _ => Err("usage: addesk-desktop ui-snapshot <home|password|login|session|ended|request|bar> <file.png>".into()),
             }
         }
         // The ADdesk account (phase 3): signup, login, status, devices, ...

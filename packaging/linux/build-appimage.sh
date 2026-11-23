@@ -54,13 +54,20 @@ fallback() { # <dir> <soname>...
 fallback xkbcommon libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1
 
 # --appimage-extract-and-run: works without FUSE (containers, WSL, CI).
+# PAM (the session broker, phase 6) must be the system's own: its modules and
+# /etc/pam.d are the system's, and a bundled libpam would not match them.
 OUTPUT="dist/ADdesk-$VERSION-$ARCH.AppImage" \
   "$LD" --appimage-extract-and-run \
   --appdir "$WORK/AppDir" \
+  --exclude-library 'libpam.so*' \
   --executable target/release/addesk-desktop \
   --desktop-file packaging/linux/addesk.desktop \
   --icon-file "$WORK/addesk.png" \
   --custom-apprun packaging/linux/AppRun \
   --output appimage
 
+if find "$WORK/AppDir" -name 'libpam*' | grep -q .; then
+  echo "libpam was bundled; it must come from the system" >&2
+  exit 1
+fi
 ls -l "dist/ADdesk-$VERSION-$ARCH.AppImage"

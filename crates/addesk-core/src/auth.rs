@@ -314,6 +314,25 @@ impl HostAuth {
         (failures, own_wait.max(all_wait))
     }
 
+    /// An own-session login (phase 6): counted against this viewer's own
+    /// limit at once, so one key cannot run guesses side by side, but against
+    /// the shared limit only when refused ([`record_shared_failure`](Self::record_shared_failure)).
+    /// On a session broker many people log in, and a login in progress (PAM
+    /// takes a moment) must not hold up someone else's.
+    pub(crate) fn count_login_attempt(&self, viewer: &[u8; 32], now: Instant) -> (u32, Duration) {
+        let mut map = self.per_viewer.lock().unwrap();
+        if map.len() >= MAX_TRACKED_VIEWERS && !map.contains_key(viewer) {
+            map.retain(|_, l| l.check(now).is_err());
+        }
+        map.entry(*viewer).or_default().record_failure(now)
+    }
+
+    /// A refused login, against the shared limit. Returns how long until the
+    /// next attempt is allowed there.
+    pub(crate) fn record_shared_failure(&self, now: Instant) -> Duration {
+        self.limiter.lock().unwrap().record_failure(now).1
+    }
+
     /// The right password: clears this viewer's count and the shared one.
     pub(crate) fn clear_attempts(&self, viewer: &[u8; 32]) {
         self.per_viewer.lock().unwrap().remove(viewer);

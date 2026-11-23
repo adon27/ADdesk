@@ -285,12 +285,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         unsafe { std::env::set_var("ADDESK_IDENTITY_DIR", "/var/lib/addesk") };
     }
     desktop::prepare()?;
-    // Inside an AppImage the program itself is not runnable on its own; the
-    // AppImage file is.
-    let helper_exe: PathBuf = match std::env::var_os("APPIMAGE") {
-        Some(p) => p.into(),
-        None => std::env::current_exe()?,
-    };
+    // The helper is this same program. Inside an AppImage that is the copy
+    // the AppImage runs (mounted or extracted), which exists while the broker
+    // runs; the helper inherits the library path the AppImage set up.
+    let helper_exe: PathBuf = std::env::current_exe()?;
     let audit = Arc::new(Audit::new(&settings.audit_log));
     let ip = crate::local_ipv4();
     let identity = crate::connect::identity()?;
