@@ -12,6 +12,10 @@ addesk-proto.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xtest"] }
 
+# Phase 7: the input desktop follower is shared with capture.
+[target.'cfg(windows)'.dependencies]
+addesk-capture.workspace = true
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [

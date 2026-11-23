@@ -123,6 +123,15 @@ pub struct DxgiCapturer {
 impl DxgiCapturer {
     /// Creates a capturer for the primary monitor (output 0 of adapter 0).
     pub fn new() -> Result<Self, CaptureError> {
+        // Phase 7: the service's helper captures whichever desktop has input
+        // (the login screen, a UAC prompt). A desktop switch shows up as
+        // access lost, and the reopen lands here again.
+        if crate::desktop::follows_input_desktop() {
+            match crate::desktop::attach_to_input_desktop() {
+                Ok(name) => eprintln!("capture: on the {name} desktop"),
+                Err(e) => eprintln!("capture: {e}"),
+            }
+        }
         unsafe {
             let (device, context) = create_device()?;
             let duplication = Self::create_duplication(&device)?;

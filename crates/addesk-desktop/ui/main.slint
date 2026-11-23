@@ -49,6 +49,7 @@ export component MainWindow inherits Window {
     callback text-key(string, bool);
     callback toggle-fullscreen();
     callback disconnect();
+    callback secure-attention();  // Ctrl+Alt+Del on the other device
 
     // Where the picture sits inside the area (image-fit: contain letterboxes it).
     property <float> area-w: area.width / 1px;
@@ -227,6 +228,13 @@ export component MainWindow inherits Window {
                         kind: root.fullscreen ? "tonal" : "ghost";
                         font-size: 13px;
                         clicked => { root.toggle-fullscreen(); keys.focus(); }
+                    }
+                    // Phase 7: works when the other device runs the ADdesk service.
+                    PillButton {
+                        text: "Ctrl+Alt+Del";
+                        kind: "ghost";
+                        font-size: 13px;
+                        clicked => { root.secure-attention(); keys.focus(); }
                     }
                     PillButton {
                         text: "Disconnect";

@@ -53,11 +53,43 @@ pub fn fraction_to_absolute(f: f32) -> i32 {
 pub struct WinInjector {
     held_keys: HashSet<u16>,       // HID usage codes currently pressed
     held_buttons: HashSet<MouseButton>,
+    /// Phase 7: move to the input desktop (login screen, UAC) as it changes.
+    follow_desktop: bool,
+    last_desktop_check: Option<std::time::Instant>,
 }
+
+/// How often a following injector checks which desktop has input.
+const DESKTOP_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl WinInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An injector for the service's helper (phase 7): it follows the input
+    /// desktop, so input reaches the login screen and UAC prompts too. Use it
+    /// on a thread that owns no windows.
+    pub fn following_input_desktop() -> Self {
+        Self { follow_desktop: true, ..Self::default() }
+    }
+
+    /// Moves to the input desktop if it is time to look (or `now_anyway`).
+    fn follow(&mut self, now_anyway: bool) {
+        if !self.follow_desktop {
+            return;
+        }
+        let due = self.last_desktop_check.is_none_or(|t| t.elapsed() >= DESKTOP_CHECK_EVERY);
+        if !(due || now_anyway) {
+            return;
+        }
+        self.last_desktop_check = Some(std::time::Instant::now());
+        let before = addesk_capture::desktop::thread_desktop_name();
+        match addesk_capture::desktop::attach_to_input_desktop() {
+            Ok(name) if before.as_deref() != Some(name.as_str()) => eprintln!("inject: now on the {name} desktop"),
+            Ok(_) => {}
+            Err(e) if now_anyway => eprintln!("inject: {e}"),
+            Err(_) => {}
+        }
     }
 
     /// Releases every key and button still held. Call this on disconnect.
@@ -139,6 +171,21 @@ impl InputInjector for WinInjector {
     type Error = InjectError;
 
     fn inject(&mut self, event: InputEvent) -> Result<(), InjectError> {
+        self.follow(false);
+        match self.inject_here(event) {
+            // The desktop may have just changed (a UAC prompt opened): move
+            // and try once more.
+            Err(InjectError::SendInputBlocked) if self.follow_desktop => {
+                self.follow(true);
+                self.inject_here(event)
+            }
+            r => r,
+        }
+    }
+}
+
+impl WinInjector {
+    fn inject_here(&mut self, event: InputEvent) -> Result<(), InjectError> {
         match event {
             InputEvent::MouseMove { x, y } => {
                 let input = mouse_input(

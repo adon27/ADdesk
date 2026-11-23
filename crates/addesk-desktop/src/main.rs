@@ -67,6 +67,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             run_snapshot(&path)
         }
         // Reachable by ADdesk ID through the signaling Worker (ADDESK_SERVER).
+        // `host --service`: started by addesk-service (phase 7), not by hand.
+        "host" if std::env::args().any(|a| a == "--service") => run_host_app(HostMode::Service, None),
         "host" => run_host_app(HostMode::Id, None),
         // Reachable by IP on the LAN only (phase 1 behaviour).
         "host-lan" => run_host_app(HostMode::Lan, None),
@@ -86,7 +88,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // through the input channel and saves the picture 2 s later: a
             // headless check that input arrives and the picture follows.
             // With `--login ACCOUNT`, an own session on a session broker.
-            let usage = "usage: addesk-desktop view-snapshot <ID or host-ip> [path] [--type TEXT] [--login ACCOUNT]";
+            // With `--cad`, Ctrl+Alt+Del first (a host run by the ADdesk service).
+            let usage = "usage: addesk-desktop view-snapshot <ID or host-ip> [path] [--type TEXT] [--login ACCOUNT] [--cad]";
             let target = target_arg(2, usage);
             let args: Vec<String> = std::env::args().collect();
             let typed = args.iter().position(|a| a == "--type").map(|i| args.get(i + 1).cloned().unwrap_or_default());
@@ -519,9 +522,26 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
     #[cfg(not(windows))]
     let ((width, height), capture) = (x11_screen()?, ResilientCapture::new(addesk_capture::X11Source { display: None }));
 
+    // Phase 7: the service's helper gets its permanent password and its
+    // request token on stdin, and follows the login screen and UAC prompts.
+    let service_link = if mode == HostMode::Service {
+        #[cfg(not(windows))]
+        return Err("host --service is the helper of the Windows service".into());
+        #[cfg(windows)]
+        {
+            addesk_capture::desktop::set_follow_input_desktop(true);
+            Some(read_service_link()?)
+        }
+    } else {
+        None
+    };
     // A new connection password each start (phase 2 task 1.2), unless
     // ADDESK_PASSWORD fixes one (for scripted two-PC runs).
-    let password = match std::env::var("ADDESK_PASSWORD") {
+    let fixed = match &service_link {
+        Some(l) => Ok(l.password.clone()),
+        None => std::env::var("ADDESK_PASSWORD"),
+    };
+    let password = match fixed {
         Ok(p) if !p.trim().is_empty() => {
             // A fixed password must not be guessable (review finding 8).
             let p = addesk_core::auth::normalize_password(&p);
@@ -605,7 +625,12 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
     })?;
 
     println!("ADdesk host: sharing a {width}x{height} screen");
-    println!("ADdesk host: connection password:  {}", group_password(&password));
+    // The service's permanent password never goes to its log.
+    if service_link.is_some() {
+        println!("ADdesk host: connection password:  the service's permanent password");
+    } else {
+        println!("ADdesk host: connection password:  {}", group_password(&password));
+    }
     match mode {
         HostMode::ProbeLan => {
             println!("ADdesk host: latency probe square shown; on the other PC run:  addesk-desktop latency-probe {ip}");
@@ -616,7 +641,7 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
             println!("ADdesk host: waiting for viewers on {ip}:{SIGNALING_PORT} ...");
         }
         // The ID is printed once registered (below).
-        HostMode::Id => {}
+        HostMode::Id | HostMode::Service => {}
     }
 
     // Encoded frames flow capture-thread -> transport; key-frame requests flow
@@ -687,7 +712,7 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
                     report(app::HostEvent::Online(ip.to_string()));
                     Box::new(LanSessions(listener))
                 }
-                HostMode::Id => {
+                HostMode::Id | HostMode::Service => {
                     let identity = handles.identity.clone();
                     let id = connect::register(&identity).await?;
                     let server = connect::server_url();
@@ -789,7 +814,25 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
         run_probe_target(probe_to_viewer, ctrl_in_rx, (width, height))?;
         return Ok(());
     }
-    drop((probe_to_viewer, ctrl_in_rx));
+    drop(probe_to_viewer);
+    // Control messages from the viewer: Ctrl+Alt+Del goes to the service.
+    let sas_token = service_link.map(|l| l.token);
+    std::thread::Builder::new().name("viewer-requests".to_string()).spawn(move || {
+        let mut ctrl_in_rx = ctrl_in_rx;
+        while let Some(msg) = ctrl_in_rx.blocking_recv() {
+            if msg == ControlMessage::SecureAttention {
+                match &sas_token {
+                    Some(token) => {
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "{}", sas_request_line(token));
+                        let _ = out.flush();
+                    }
+                    None => println!("ADdesk host: the viewer asked for Ctrl+Alt+Del; only the ADdesk service can send it"),
+                }
+            }
+        }
+    })?;
     transport()?;
     Ok(())
 }
@@ -824,6 +867,37 @@ enum HostMode {
     Lan,
     /// LAN, one session, with the latency probe's square (`probe-host`).
     ProbeLan,
+    /// By ID, as the helper of the Windows service (`host --service`, phase
+    /// 7): the service's identity and permanent password, following the
+    /// login screen and UAC prompts, Ctrl+Alt+Del through the service.
+    Service,
+}
+
+/// What the service hands its helper on stdin: the permanent password, then
+/// the token that marks the helper's requests to the service.
+struct ServiceLink {
+    password: String,
+    token: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_service_link() -> Result<ServiceLink, Box<dyn std::error::Error>> {
+    let mut lines = std::io::stdin().lines();
+    let mut next = || -> Result<String, Box<dyn std::error::Error>> {
+        Ok(lines.next().ok_or("the service gave no password and token on stdin")??.trim_end().to_string())
+    };
+    let password = next()?;
+    let token = next()?;
+    if password.is_empty() || token.len() < 16 {
+        return Err("the service's password or token is missing".into());
+    }
+    Ok(ServiceLink { password, token })
+}
+
+/// The line the helper prints to ask the service for Ctrl+Alt+Del. Only the
+/// service knows the token, so no one else can forge it.
+pub fn sas_request_line(token: &str) -> String {
+    format!("ADDESK-SAS {token}")
 }
 
 /// Where the host's viewers come from, one session at a time.
@@ -855,7 +929,12 @@ fn spawn_injector() -> Result<tokio::sync::mpsc::UnboundedSender<addesk_core::pr
         .name("inject".to_string())
         .spawn(move || {
             use addesk_input::{InputInjector, WinInjector};
-            let mut injector = WinInjector::new();
+            // The service's helper follows the login screen and UAC prompts.
+            let mut injector = if addesk_capture::desktop::follows_input_desktop() {
+                WinInjector::following_input_desktop()
+            } else {
+                WinInjector::new()
+            };
             while let Some(event) = rx.blocking_recv() {
                 if let Err(e) = injector.inject(event) {
                     eprintln!("inject: {e}");
@@ -1357,6 +1436,11 @@ pub(crate) fn open_session(
     let end = std::rc::Rc::new(end);
     let e = end.clone();
     ui.on_disconnect(move || e());
+    // Phase 7: Ctrl+Alt+Del on the other device (its ADdesk service sends it).
+    let (viewer_ctrl_tx, viewer_ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<addesk_core::proto::ControlMessage>();
+    ui.on_secure_attention(move || {
+        let _ = viewer_ctrl_tx.send(addesk_core::proto::ControlMessage::SecureAttention);
+    });
     let e = end.clone();
     ui.window().on_close_requested(move || {
         e();
@@ -1406,7 +1490,7 @@ pub(crate) fn open_session(
                     control_tx,
                     input_rx,
                     net_tx,
-                    control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
+                    control_out_rx: viewer_ctrl_rx,
                     password: password.clone(),
                     network_change_rx: watch_network(local_ip),
                     identity: device_identity.clone(),
@@ -1574,6 +1658,9 @@ fn run_view_snapshot(
     let (password, login) = viewer_credentials()?;
     let target = host_ip.clone();
     let device_identity = connect::identity()?;
+    // `--cad` (phase 7): control messages to the host, for Ctrl+Alt+Del.
+    let (ctrl_out_tx, ctrl_out_rx) = tokio::sync::mpsc::unbounded_channel::<addesk_core::proto::ControlMessage>();
+    let cad_tx = std::env::args().any(|a| a == "--cad").then_some(ctrl_out_tx);
     use addesk_codec::{H264Decoder, VideoDecoder};
     use addesk_core::transport::ViewerHandles;
     use std::time::Duration;
@@ -1618,11 +1705,17 @@ fn run_view_snapshot(
         let mut typing = typed;
         let mut typed_at: Option<Instant> = None;
         let mut latest = None;
+        let mut cad = cad_tx;
         loop {
             match video_rx.try_recv() {
                 Ok(data) => match decoder.decode(&data) {
                     Ok(Some(frame)) => {
-                        if let Some(text) = typing.take() {
+                        // `--cad`: Ctrl+Alt+Del, and the picture 2 s later.
+                        if let Some(tx) = cad.take() {
+                            let _ = tx.send(addesk_core::proto::ControlMessage::SecureAttention);
+                            println!("view-snapshot: sent Ctrl+Alt+Del");
+                            typed_at = Some(Instant::now());
+                        } else if let Some(text) = typing.take() {
                             type_text(&input_tx, &text);
                             println!("view-snapshot: typed {text:?} and Enter");
                             typed_at = Some(Instant::now());
@@ -1667,7 +1760,7 @@ fn run_view_snapshot(
                 control_tx,
                 input_rx,
                 net_tx,
-                control_out_rx: tokio::sync::mpsc::unbounded_channel().1,
+                control_out_rx: ctrl_out_rx,
                 password: password.clone(),
                 network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
                 identity: device_identity.clone(),

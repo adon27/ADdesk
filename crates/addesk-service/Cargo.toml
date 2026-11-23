@@ -6,3 +6,21 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rpassword = "7"
+
+# Phase 7: the Windows service. It runs as LocalSystem and keeps the host
+# helper (addesk-desktop host --service) running in the console session.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+]

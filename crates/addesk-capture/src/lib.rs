@@ -9,6 +9,10 @@ pub use dxgi::{primary_screen_size, DxgiCapturer};
 #[cfg(windows)]
 pub mod gdi;
 
+// Phase 7: the service's helper follows the login screen and UAC prompts.
+#[cfg(windows)]
+pub mod desktop;
+
 pub mod resilient;
 
 #[cfg(target_os = "linux")]

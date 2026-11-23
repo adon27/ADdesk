@@ -20,7 +20,8 @@ pub mod signal;
 /// 5: each end proves its device identity (`Identity`) before the check.
 /// 6: the person at the host is asked first (`AwaitingApproval`, `Declined`).
 /// 7: own sessions (`SessionLogin`, `ModeUnavailable`).
-pub const PROTOCOL_VERSION: u16 = 7;
+/// 8: Ctrl+Alt+Del (`SecureAttention`).
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +112,10 @@ pub enum ControlMessage {
     /// (a session broker asked for a shared screen, or a shared-screen host
     /// asked for an own session). The host then ends the session.
     ModeUnavailable { reason: String },
+    /// Viewer -> host (protocol 8): press Ctrl+Alt+Del on the host. Only the
+    /// Windows service can (Windows takes it from a service alone); other
+    /// hosts ignore it.
+    SecureAttention,
 }
 
 impl ControlMessage {
@@ -150,7 +155,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 7 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 8 });
     }
 
     #[test]
@@ -185,6 +190,7 @@ mod tests {
             ControlMessage::Declined,
             ControlMessage::SessionLogin { user: "alice".into(), password: "pä55 word".into() },
             ControlMessage::ModeUnavailable { reason: "own sessions only".into() },
+            ControlMessage::SecureAttention,
         ];
         for msg in cases {
             let bytes = wire::encode(&msg).expect("encode");
