@@ -400,7 +400,7 @@ pub fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }) as Rc<dyn Fn()>
             };
-            match crate::open_session(target, password.to_string(), on_close) {
+            match crate::open_session(target, password.to_string(), None, on_close) {
                 Ok(w) => sessions.borrow_mut().push((n, w)),
                 Err(e) => home.set_connect_error(format!("Could not open the session: {e}").into()),
             }

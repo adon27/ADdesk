@@ -36,10 +36,43 @@ export interface IceServer {
   credential?: string;
 }
 
+/**
+ * Phase 6: a host may take several viewers at once (`multi_viewer` in its
+ * hello). Messages between such a host and the server carry the viewer's
+ * session tag; viewers and plain hosts never see one.
+ */
+export const MAX_VIEWERS = 8;
+
 export type ClientMessage =
-  | { type: "hello"; role: Role; device_id: string; signature: Uint8Array }
-  | { type: "relay"; payload: Record<string, unknown> }
-  | { type: "end_session" };
+  | { type: "hello"; role: Role; device_id: string; signature: Uint8Array; multi_viewer: boolean }
+  | { type: "relay"; payload: Record<string, unknown>; session?: string }
+  | { type: "end_session"; session?: string };
+
+const SESSION_TAG = /^[A-Za-z0-9_-]{1,32}$/;
+
+export function isSessionTag(v: unknown): v is string {
+  return typeof v === "string" && SESSION_TAG.test(v);
+}
+
+/** A fresh session tag: 9 random bytes, 12 characters of base64url. */
+export function newSessionTag(): string {
+  return b64encode(crypto.getRandomValues(new Uint8Array(9)));
+}
+
+/** Exactly `required`, plus any of `optional`. */
+function keysWithOptional(obj: Record<string, unknown>, required: string[], optional: string[]): void {
+  const have = Object.keys(obj);
+  const allowed = new Set([...required, ...optional]);
+  if (!required.every((k) => Object.hasOwn(obj, k)) || !have.every((k) => allowed.has(k))) {
+    throw new ProtocolError(`expected fields ${required.join(", ")} (optional ${optional.join(", ")}); got ${have.join(", ")}`);
+  }
+}
+
+function optionalSession(obj: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(obj, "session")) return undefined;
+  if (!isSessionTag(obj.session)) throw new ProtocolError("session must be 1-32 characters of A-Z, a-z, 0-9, _ or -");
+  return obj.session;
+}
 
 /** Thrown for any message that does not follow the protocol. */
 export class ProtocolError extends Error {}
@@ -104,19 +137,26 @@ export function parseClientMessage(json: unknown): ClientMessage {
   if (!isObject(json)) throw new ProtocolError("expected an object");
   switch (json.type) {
     case "hello": {
-      exactKeys(json, ["type", "role", "device_id", "signature"]);
+      keysWithOptional(json, ["type", "role", "device_id", "signature"], ["multi_viewer"]);
       if (json.role !== "host" && json.role !== "viewer") throw new ProtocolError("role must be host or viewer");
       if (!isDeviceId(json.device_id)) throw new ProtocolError("device_id must be 9 digits");
-      return { type: "hello", role: json.role, device_id: json.device_id, signature: bytesField(json, "signature", 64) };
+      if (Object.hasOwn(json, "multi_viewer") && typeof json.multi_viewer !== "boolean") {
+        throw new ProtocolError("multi_viewer must be true or false");
+      }
+      const multi_viewer = json.multi_viewer === true;
+      if (multi_viewer && json.role !== "host") throw new ProtocolError("only a host takes several viewers");
+      return { type: "hello", role: json.role, device_id: json.device_id, signature: bytesField(json, "signature", 64), multi_viewer };
     }
     case "relay": {
-      exactKeys(json, ["type", "payload"]);
+      keysWithOptional(json, ["type", "payload"], ["session"]);
       if (!isObject(json.payload)) throw new ProtocolError("payload must be an object");
-      return { type: "relay", payload: json.payload };
+      const session = optionalSession(json);
+      return session === undefined ? { type: "relay", payload: json.payload } : { type: "relay", payload: json.payload, session };
     }
     case "end_session": {
-      exactKeys(json, ["type"]);
-      return { type: "end_session" };
+      keysWithOptional(json, ["type"], ["session"]);
+      const session = optionalSession(json);
+      return session === undefined ? { type: "end_session" } : { type: "end_session", session };
     }
     default:
       throw new ProtocolError("unknown message type");
@@ -128,9 +168,11 @@ export function parseClientMessage(json: unknown): ClientMessage {
 export const serverMessage = {
   challenge: (nonce: Uint8Array) => ({ type: "challenge", version: SIGNAL_VERSION, nonce: b64encode(nonce) }),
   welcome: () => ({ type: "welcome" }),
-  peerJoined: (ice_servers: IceServer[], peer: PeerInfo) => ({ type: "peer_joined", ice_servers, peer }),
-  peerLeft: () => ({ type: "peer_left" }),
-  relay: (payload: Record<string, unknown>) => ({ type: "relay", payload }),
+  peerJoined: (ice_servers: IceServer[], peer: PeerInfo, session?: string) =>
+    session === undefined ? { type: "peer_joined", ice_servers, peer } : { type: "peer_joined", ice_servers, peer, session },
+  peerLeft: (session?: string) => (session === undefined ? { type: "peer_left" } : { type: "peer_left", session }),
+  relay: (payload: Record<string, unknown>, session?: string) =>
+    session === undefined ? { type: "relay", payload } : { type: "relay", payload, session },
   error: (code: ErrorCode, message: string) => ({ type: "error", code, message }),
 };
 

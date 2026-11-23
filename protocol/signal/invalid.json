@@ -134,6 +134,47 @@
       "nonce": "AAECAwQFBgcICQoLDA0ODw"
     }
   },
+  "multi_viewer_not_bool": {
+    "as": "client",
+    "json": {
+      "type": "hello",
+      "role": "host",
+      "device_id": "123456789",
+      "signature": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-Pw",
+      "multi_viewer": "yes"
+    }
+  },
+  "session_empty": {
+    "as": "client",
+    "json": {
+      "type": "end_session",
+      "session": ""
+    }
+  },
+  "session_bad_characters": {
+    "as": "client",
+    "json": {
+      "type": "relay",
+      "payload": {
+        "kind": "end_of_candidates"
+      },
+      "session": "a b"
+    }
+  },
+  "session_too_long": {
+    "as": "client",
+    "json": {
+      "type": "end_session",
+      "session": "sssssssssssssssssssssssssssssssss"
+    }
+  },
+  "session_as_number": {
+    "as": "client",
+    "json": {
+      "type": "end_session",
+      "session": 7
+    }
+  },
   "pake_too_long": {
     "as": "client",
     "worker": false,

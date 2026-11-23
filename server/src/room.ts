@@ -9,7 +9,9 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   MAX_MESSAGE_BYTES,
+  MAX_VIEWERS,
   ProtocolError,
+  newSessionTag,
   authMessage,
   b64decode,
   b64encode,
@@ -35,7 +37,10 @@ type Attachment =
   | { state: "pending"; target: string; nonce: string; since: number }
   // A hello arrived and is being checked.
   | { state: "checking"; target: string; since: number }
-  | { state: "host" | "viewer"; target: string; device: string }
+  // `multi`: the host takes several viewers at once, each named by a session
+  // tag (phase 6). A viewer's `session` is its tag (unused with a plain host).
+  | { state: "host"; target: string; device: string; multi?: boolean }
+  | { state: "viewer"; target: string; device: string; session?: string }
   // Closed by us or by the client; ignored from now on.
   | { state: "gone"; target: string };
 
@@ -80,20 +85,26 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
       switch (att.state) {
         case "pending":
           if (msg.type !== "hello") throw new ProtocolError("say hello first");
-          await this.hello(ws, att, msg.role, msg.device_id, msg.signature);
+          await this.hello(ws, att, msg.role, msg.device_id, msg.signature, msg.multi_viewer);
           return;
         case "checking":
           throw new ProtocolError("wait for the answer to your hello");
         case "host":
-        case "viewer":
+        case "viewer": {
+          if (msg.type === "hello") throw new ProtocolError("already said hello");
+          // Only a host with several viewers names sessions, and it must.
+          const multi = att.state === "host" && att.multi === true;
+          if (multi && msg.session === undefined) throw new ProtocolError("name the session");
+          if (!multi && msg.session !== undefined) throw new ProtocolError("no sessions to name on this connection");
           if (msg.type === "end_session") {
             if (att.state !== "host") throw new ProtocolError("only the host ends a session");
-            this.endSession(att.target);
+            this.endSession(att.target, msg.session);
             return;
           }
-          if (msg.type !== "relay") throw new ProtocolError("already said hello");
-          this.relay(ws, att.state, msg.payload);
+          if (att.state === "host") this.relayFromHost(ws, msg.payload, msg.session);
+          else this.relayFromViewer(ws, att, msg.payload);
           return;
+        }
       }
     } catch (e) {
       if (e instanceof ProtocolError) this.refuse(ws, "bad_request", e.message);
@@ -138,7 +149,14 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
 
   // ---- steps ----
 
-  private async hello(ws: WebSocket, att: Extract<Attachment, { state: "pending" }>, role: Role, device: string, signature: Uint8Array) {
+  private async hello(
+    ws: WebSocket,
+    att: Extract<Attachment, { state: "pending" }>,
+    role: Role,
+    device: string,
+    signature: Uint8Array,
+    multi: boolean,
+  ) {
     const { target, since } = att;
     // Mark it first: a second hello while this one is being checked is refused.
     this.attach(ws, { state: "checking", target, since });
@@ -162,7 +180,7 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
         // The newest host connection wins (the old one may be a dead link).
         this.refuse(old, "unauthorized", "replaced by a newer connection from this device", CLOSE_NORMAL);
       }
-      this.attach(ws, { state: "host", target, device });
+      this.attach(ws, multi ? { state: "host", target, device, multi: true } : { state: "host", target, device });
       send(ws, serverMessage.welcome());
       // For the account's device list: when this device was last online.
       // After the pairing step above, so the await cannot break it.
@@ -176,8 +194,13 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
 
     const host = this.sockets("host")[0];
     if (!host) return this.refuse(ws, "host_offline", "host is not connected");
-    if (this.sockets("viewer").length > 0) return this.refuse(ws, "busy", "host already has a viewer");
-    this.attach(ws, { state: "viewer", target, device });
+    const hostAtt = this.attachment(host);
+    const multiHost = hostAtt?.state === "host" && hostAtt.multi === true;
+    const viewers = this.sockets("viewer").length;
+    if (!multiHost && viewers > 0) return this.refuse(ws, "busy", "host already has a viewer");
+    if (multiHost && viewers >= MAX_VIEWERS) return this.refuse(ws, "busy", `host already has ${MAX_VIEWERS} viewers`);
+    const session = multiHost ? newSessionTag() : undefined;
+    this.attach(ws, session === undefined ? { state: "viewer", target, device } : { state: "viewer", target, device, session });
     send(ws, serverMessage.welcome());
 
     const servers = await iceServers(this.env);
@@ -187,28 +210,49 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
     // Either side may have left while these were fetched; then `left` has
     // told the other one already.
     if (hostKey && this.attachment(ws)?.state === "viewer" && this.attachment(host)?.state === "host") {
-      send(host, serverMessage.peerJoined(servers, { device_id: device, public_key: b64encode(key!) }));
+      send(host, serverMessage.peerJoined(servers, { device_id: device, public_key: b64encode(key!) }, session));
       send(ws, serverMessage.peerJoined(servers, { device_id: target, public_key: b64encode(hostKey) }));
     }
   }
 
-  private relay(ws: WebSocket, from: "host" | "viewer", payload: Record<string, unknown>) {
-    const peer = this.sockets(from === "host" ? "viewer" : "host")[0];
-    if (!peer) {
+  private relayFromViewer(ws: WebSocket, att: Extract<Attachment, { state: "viewer" }>, payload: Record<string, unknown>) {
+    const host = this.sockets("host")[0];
+    if (!host) {
       // Not fatal: the peer may have left a moment ago.
       send(ws, serverMessage.error("no_peer", "no one to relay to"));
       return;
     }
-    send(peer, serverMessage.relay(payload));
+    send(host, serverMessage.relay(payload, att.session));
   }
 
-  /** The host's session is over: tell the viewer and free the slot. */
-  private endSession(target: string) {
-    for (const viewer of this.sockets("viewer")) {
+  private relayFromHost(ws: WebSocket, payload: Record<string, unknown>, session: string | undefined) {
+    const viewer = this.viewers(session)[0];
+    if (!viewer) {
+      send(ws, serverMessage.error("no_peer", "no one to relay to"));
+      return;
+    }
+    send(viewer, serverMessage.relay(payload));
+  }
+
+  /**
+   * The host's session is over: tell the viewer and free the slot. A host
+   * with several viewers names the one; a plain host ends its only one.
+   */
+  private endSession(target: string, session: string | undefined) {
+    for (const viewer of this.viewers(session)) {
       send(viewer, serverMessage.peerLeft());
       this.attach(viewer, { state: "gone", target });
       closeQuietly(viewer, CLOSE_NORMAL, "session ended");
     }
+  }
+
+  /** The viewer with this session tag, or every viewer when there is no tag. */
+  private viewers(session: string | undefined): WebSocket[] {
+    return this.sockets("viewer").filter((v) => {
+      if (session === undefined) return true;
+      const att = this.attachment(v);
+      return att?.state === "viewer" && att.session === session;
+    });
   }
 
   /** A connection has gone: tell its peer. Safe to call more than once. */
@@ -217,7 +261,8 @@ export class DeviceRoom extends DurableObject<RoomEnv> {
     if (!att || att.state === "gone") return;
     this.attach(ws, { state: "gone", target: att.target });
     if (att.state === "viewer") {
-      for (const host of this.sockets("host")) send(host, serverMessage.peerLeft());
+      // A host with several viewers learns which one left.
+      for (const host of this.sockets("host")) send(host, serverMessage.peerLeft(att.session));
     } else if (att.state === "host") {
       // No session without the host: tell the viewer and close it.
       for (const viewer of this.sockets("viewer")) {

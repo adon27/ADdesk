@@ -113,10 +113,10 @@ export async function open(targetId: string): Promise<{ socket: TestSocket; nonc
 }
 
 /** Opens a connection and answers the challenge correctly. */
-export async function connect(device: Device, role: Role, targetId = device.id): Promise<TestSocket> {
+export async function connect(device: Device, role: Role, targetId = device.id, extra: Record<string, unknown> = {}): Promise<TestSocket> {
   const { socket, nonce } = await open(targetId);
   const signature = await device.sign(authMessage(role, device.id, targetId, nonce));
-  socket.send({ type: "hello", role, device_id: device.id, signature: b64encode(signature) });
+  socket.send({ type: "hello", role, device_id: device.id, signature: b64encode(signature), ...extra });
   return socket;
 }
 

@@ -33,7 +33,12 @@ describe("shared fixtures", () => {
       } else if (f.as === "client") {
         const m = parseClientMessage(f.json);
         // Re-encoded, it is the fixture again.
-        const back = m.type === "hello" ? { ...m, signature: b64encode(m.signature) } : m;
+        // (A hello without `multi_viewer` means false.)
+        const hello = (h: Extract<typeof m, { type: "hello" }>) => {
+          const { multi_viewer, ...rest } = h;
+          return { ...rest, signature: b64encode(h.signature), ...(multi_viewer ? { multi_viewer } : {}) };
+        };
+        const back = m.type === "hello" ? hello(m) : m;
         expect(back, name).toEqual(f.json);
         n++;
       }
@@ -52,6 +57,13 @@ describe("shared fixtures", () => {
       server_relay_answer: serverMessage.relay(f.server_relay_answer!.json.payload),
       error_host_offline: serverMessage.error("host_offline", "host is not connected"),
       error_no_peer: serverMessage.error("no_peer", "no one to relay to"),
+      peer_joined_tagged: serverMessage.peerJoined(
+        f.peer_joined_tagged!.json.ice_servers,
+        f.peer_joined_tagged!.json.peer,
+        f.peer_joined_tagged!.json.session,
+      ),
+      peer_left_tagged: serverMessage.peerLeft(f.peer_left_tagged!.json.session),
+      server_relay_tagged: serverMessage.relay(f.server_relay_tagged!.json.payload, f.server_relay_tagged!.json.session),
     };
     const serverNames = entries(messages).filter(([, x]) => x.as === "server").map(([k]) => k);
     expect(Object.keys(built).sort()).toEqual(serverNames.sort());

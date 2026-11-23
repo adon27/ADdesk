@@ -19,9 +19,11 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use std::collections::HashMap;
+
 use addesk_proto::signal::{
     ClientMessage, DeviceId, ErrorCode, IceServer, PeerInfo, PeerMessage, RegisterRequest, RegisterResponse, ServerMessage,
-    SignalRole, auth_message, from_json, to_json, SIGNAL_VERSION,
+    SessionTag, SignalRole, auth_message, from_json, to_json, SIGNAL_VERSION,
 };
 
 use super::SignalLink;
@@ -165,6 +167,7 @@ async fn authenticate(
     own_id: &DeviceId,
     role: SignalRole,
     target: &DeviceId,
+    multi_viewer: bool,
 ) -> Result<Ws, SignalError> {
     install_tls_provider();
     let (mut ws, _) = tokio::time::timeout(STEP_TIMEOUT, tokio_tungstenite::connect_async(ws_url(server, target)))
@@ -181,7 +184,7 @@ async fn authenticate(
         other => return Err(unexpected(other)),
     };
     let signature = identity.sign(&auth_message(role, own_id, target, &nonce));
-    send(&mut ws, &ClientMessage::Hello { role, device_id: own_id.clone(), signature }).await?;
+    send(&mut ws, &ClientMessage::Hello { role, device_id: own_id.clone(), signature, multi_viewer }).await?;
     match recv_in_time(&mut ws).await? {
         ServerMessage::Welcome => Ok(ws),
         other => Err(unexpected(other)),
@@ -204,9 +207,9 @@ pub async fn connect_viewer(
     own_id: &DeviceId,
     target: &DeviceId,
 ) -> Result<SignalLink, SignalError> {
-    let mut ws = authenticate(server, identity, own_id, SignalRole::Viewer, target).await?;
+    let mut ws = authenticate(server, identity, own_id, SignalRole::Viewer, target, false).await?;
     let (ice_servers, peer) = match recv_in_time(&mut ws).await? {
-        ServerMessage::PeerJoined { ice_servers, peer } => (ice_servers, peer),
+        ServerMessage::PeerJoined { ice_servers, peer, .. } => (ice_servers, peer),
         other => return Err(unexpected(other)),
     };
     check_announced_peer(target, &peer)?;
@@ -278,30 +281,107 @@ async fn pump(
         match step {
             Step::Server(msg) => match msg? {
                 None => return Ok(()),
-                Some(ServerMessage::Relay { payload }) => {
+                Some(ServerMessage::Relay { payload, .. }) => {
                     if let Some((in_tx, _)) = session.as_ref() {
                         let _ = in_tx.send(payload);
                     }
                 }
-                Some(ServerMessage::PeerJoined { ice_servers, peer }) => {
+                Some(ServerMessage::PeerJoined { ice_servers, peer, .. }) => {
                     if let Some(f) = on_joined.as_mut() {
                         *session = f(ice_servers, peer);
                     }
                 }
                 // Ends the session's rx; the transport decides what that means.
-                Some(ServerMessage::PeerLeft) => *session = None,
+                Some(ServerMessage::PeerLeft { .. }) => *session = None,
                 Some(ServerMessage::Error { code: ErrorCode::NoPeer, .. }) => {}
                 Some(ServerMessage::Error { code, message }) => return Err(SignalError::Refused { code, message }),
                 Some(other) => tracing::debug!("signaling: ignored {other:?}"),
             },
-            Step::Outgoing(Some(payload)) => send(ws, &ClientMessage::Relay { payload }).await?,
+            Step::Outgoing(Some(payload)) => send(ws, &ClientMessage::Relay { payload, session: None }).await?,
             // The transport dropped its link: this session is over for us.
             // A host tells the server, which frees the viewer slot (otherwise
             // a viewer could hold it after the session ended).
             Step::Outgoing(None) => {
                 *session = None;
                 if on_joined.is_some() {
-                    send(ws, &ClientMessage::EndSession).await?;
+                    send(ws, &ClientMessage::EndSession { session: None }).await?;
+                }
+            }
+            Step::Ping => {
+                ws.send(Message::text("ping")).await.map_err(|e| SignalError::Network(e.to_string()))?;
+            }
+        }
+    }
+}
+
+/// [`pump`] for a host that takes several viewers at once (phase 6). Each
+/// `peer_joined` gives a new [`SignalLink`] on `links`; messages are routed by
+/// the session tag the server puts on each. A transport dropping its link
+/// ends that session alone.
+async fn pump_multi(ws: &mut Ws, links: &mpsc::UnboundedSender<SignalLink>) -> Result<(), SignalError> {
+    let mut sessions: HashMap<SessionTag, mpsc::UnboundedSender<PeerMessage>> = HashMap::new();
+    // Every session's outgoing messages, merged; `None` when its link is dropped.
+    let (merged_tx, mut merged_rx) = mpsc::unbounded_channel::<(SessionTag, Option<PeerMessage>)>();
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await; // the first tick is immediate
+    loop {
+        enum Step {
+            Server(Result<Option<ServerMessage>, SignalError>),
+            Outgoing(SessionTag, Option<PeerMessage>),
+            Ping,
+        }
+        let step = tokio::select! {
+            msg = recv(ws) => Step::Server(msg),
+            Some((tag, out)) = merged_rx.recv() => Step::Outgoing(tag, out),
+            _ = ping.tick() => Step::Ping,
+        };
+        match step {
+            Step::Server(msg) => match msg? {
+                None => return Ok(()),
+                Some(ServerMessage::Relay { payload, session: Some(tag) }) => {
+                    if let Some(in_tx) = sessions.get(&tag) {
+                        let _ = in_tx.send(payload);
+                    }
+                }
+                Some(ServerMessage::PeerJoined { ice_servers, peer, session: Some(tag) }) => {
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<PeerMessage>();
+                    let merged = merged_tx.clone();
+                    let t = tag.clone();
+                    tokio::spawn(async move {
+                        while let Some(m) = out_rx.recv().await {
+                            if merged.send((t.clone(), Some(m))).is_err() {
+                                return;
+                            }
+                        }
+                        let _ = merged.send((t, None));
+                    });
+                    tracing::info!("signaling: viewer {} joined (session {tag})", peer.device_id);
+                    sessions.insert(tag, in_tx);
+                    let link = SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default(), peer: Some(peer) };
+                    if links.send(link).is_err() {
+                        return Ok(()); // nobody wants sessions any more
+                    }
+                }
+                // Ends that session's rx; the transport decides what that means.
+                Some(ServerMessage::PeerLeft { session: Some(tag) }) => {
+                    sessions.remove(&tag);
+                }
+                Some(ServerMessage::Error { code: ErrorCode::NoPeer, .. }) => {}
+                Some(ServerMessage::Error { code, message }) => return Err(SignalError::Refused { code, message }),
+                Some(other) => tracing::debug!("signaling: ignored {other:?}"),
+            },
+            Step::Outgoing(tag, Some(payload)) => {
+                // A viewer that has left gets nothing more.
+                if sessions.contains_key(&tag) {
+                    send(ws, &ClientMessage::Relay { payload, session: Some(tag) }).await?;
+                }
+            }
+            // The transport dropped its link: tell the server, which frees
+            // the viewer's slot.
+            Step::Outgoing(tag, None) => {
+                if sessions.remove(&tag).is_some() {
+                    send(ws, &ClientMessage::EndSession { session: Some(tag) }).await?;
                 }
             }
             Step::Ping => {
@@ -323,7 +403,23 @@ impl HostSignaling {
     /// connection is authenticated, so a wrong server or key fails here.
     /// After that it reconnects by itself when the connection drops.
     pub async fn connect(server: &str, identity: Arc<DeviceIdentity>, own_id: DeviceId) -> Result<Self, SignalError> {
-        let first = authenticate(server, &identity, &own_id, SignalRole::Host, &own_id).await?;
+        Self::connect_with(server, identity, own_id, false).await
+    }
+
+    /// [`connect`](Self::connect) for a host that serves several viewers at
+    /// once (phase 6, the session broker): [`next_session`](Self::next_session)
+    /// gives a new link while earlier ones are still running.
+    pub async fn connect_multi(server: &str, identity: Arc<DeviceIdentity>, own_id: DeviceId) -> Result<Self, SignalError> {
+        Self::connect_with(server, identity, own_id, true).await
+    }
+
+    async fn connect_with(
+        server: &str,
+        identity: Arc<DeviceIdentity>,
+        own_id: DeviceId,
+        multi: bool,
+    ) -> Result<Self, SignalError> {
+        let first = authenticate(server, &identity, &own_id, SignalRole::Host, &own_id, multi).await?;
         tracing::info!("signaling: host {own_id} online");
         let (sessions_tx, sessions) = mpsc::unbounded_channel();
         let server = server.to_string();
@@ -334,7 +430,7 @@ impl HostSignaling {
             loop {
                 let mut conn = match ws.take() {
                     Some(c) => c,
-                    None => match authenticate(&server, &identity, &id, SignalRole::Host, &id).await {
+                    None => match authenticate(&server, &identity, &id, SignalRole::Host, &id, multi).await {
                         Ok(c) => {
                             tracing::info!("signaling: host {id} back online");
                             backoff = RECONNECT_MIN;
@@ -352,15 +448,20 @@ impl HostSignaling {
                         }
                     },
                 };
-                let mut session = None;
-                let tx = sessions_tx.clone();
-                let mut on_joined = move |ice_servers: Vec<IceServer>, peer: PeerInfo| {
-                    let (in_tx, in_rx) = mpsc::unbounded_channel();
-                    let (out_tx, out_rx) = mpsc::unbounded_channel();
-                    tx.send(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default(), peer: Some(peer) }).ok()?;
-                    Some((in_tx, out_rx))
+                let result = if multi {
+                    pump_multi(&mut conn, &sessions_tx).await
+                } else {
+                    let mut session = None;
+                    let tx = sessions_tx.clone();
+                    let mut on_joined = move |ice_servers: Vec<IceServer>, peer: PeerInfo| {
+                        let (in_tx, in_rx) = mpsc::unbounded_channel();
+                        let (out_tx, out_rx) = mpsc::unbounded_channel();
+                        tx.send(SignalLink { tx: out_tx, rx: in_rx, ice_servers, policy: Default::default(), peer: Some(peer) })
+                            .ok()?;
+                        Some((in_tx, out_rx))
+                    };
+                    pump(&mut conn, &mut session, Some(&mut on_joined)).await
                 };
-                let result = pump(&mut conn, &mut session, Some(&mut on_joined)).await;
                 if sessions_tx.is_closed() {
                     return; // nobody wants sessions any more
                 }

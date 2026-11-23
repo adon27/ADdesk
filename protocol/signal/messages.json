@@ -96,6 +96,34 @@
       "type": "end_session"
     }
   },
+  "hello_host_multi": {
+    "as": "client",
+    "json": {
+      "type": "hello",
+      "role": "host",
+      "device_id": "123456789",
+      "signature": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHiImKi4yNjo-QkZKTlJWWl5iZmpucnZ6foKGiow",
+      "multi_viewer": true
+    }
+  },
+  "relay_answer_tagged": {
+    "as": "client",
+    "json": {
+      "type": "relay",
+      "payload": {
+        "kind": "answer",
+        "sdp": "v=0\r\n"
+      },
+      "session": "s-Ab3_x9"
+    }
+  },
+  "end_session_tagged": {
+    "as": "client",
+    "json": {
+      "type": "end_session",
+      "session": "s-Ab3_x9"
+    }
+  },
   "challenge": {
     "as": "server",
     "json": {
@@ -156,6 +184,42 @@
     "as": "server",
     "json": {
       "type": "peer_left"
+    }
+  },
+  "peer_joined_tagged": {
+    "as": "server",
+    "json": {
+      "type": "peer_joined",
+      "ice_servers": [
+        {
+          "urls": [
+            "stun:stun.cloudflare.com:3478"
+          ]
+        }
+      ],
+      "peer": {
+        "device_id": "987654321",
+        "public_key": "CgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCk"
+      },
+      "session": "s-Ab3_x9"
+    }
+  },
+  "peer_left_tagged": {
+    "as": "server",
+    "json": {
+      "type": "peer_left",
+      "session": "s-Ab3_x9"
+    }
+  },
+  "server_relay_tagged": {
+    "as": "server",
+    "json": {
+      "type": "relay",
+      "payload": {
+        "kind": "offer",
+        "sdp": "v=0\r\n"
+      },
+      "session": "s-Ab3_x9"
     }
   },
   "server_relay_answer": {

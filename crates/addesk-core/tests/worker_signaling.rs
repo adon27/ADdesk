@@ -104,6 +104,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
             identity: host_identity.clone(),
             peer_check: addesk_core::auth::accept_any_peer(),
             approval: None,
+            login: None,
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -113,7 +114,7 @@ async fn host_and_viewer_meet_by_id_and_stream() {
     let viewer_task = tokio::spawn(run_viewer(
         viewer_link,
         ip,
-        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into(), network_change_rx: mpsc::unbounded_channel().1, identity: viewer_identity.clone(), peer_check: addesk_core::auth::accept_any_peer() },
+        ViewerHandles { video_tx: vtx, control_tx: ctx, input_rx: irx, net_tx: ntx, control_out_rx: mpsc::unbounded_channel().1, password: "k7m2p9xq".into(), network_change_rx: mpsc::unbounded_channel().1, identity: viewer_identity.clone(), peer_check: addesk_core::auth::accept_any_peer(), login: None },
     ));
     tokio::spawn(async move {
         let mut enc = H264Encoder::new(2_000_000, 30.0).unwrap();
@@ -211,6 +212,7 @@ async fn a_relay_only_session_through_the_workers_turn() {
             identity: host_identity.clone(),
             peer_check: addesk_core::auth::accept_any_peer(),
             approval: None,
+            login: None,
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -230,6 +232,7 @@ async fn a_relay_only_session_through_the_workers_turn() {
             network_change_rx: mpsc::unbounded_channel().1,
             identity: viewer_identity.clone(),
             peer_check: addesk_core::auth::accept_any_peer(),
+            login: None,
         },
     ));
     tokio::spawn(async move {
@@ -279,4 +282,39 @@ async fn a_relay_only_session_through_the_workers_turn() {
 
     viewer_task.abort();
     host_task.abort();
+}
+
+/// Phase 6: a multi-viewer host gets one link per viewer, at the same time,
+/// and each link carries only its own viewer's messages.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Worker: `npm run dev` in server/"]
+async fn a_multi_viewer_host_keeps_each_viewer_apart() {
+    use addesk_core::signal::PeerMessage;
+    let (host_identity, host_id) = new_device().await;
+    let mut host = HostSignaling::connect_multi(&server(), host_identity, host_id.clone()).await.unwrap();
+    let wait = Duration::from_secs(10);
+
+    let (a_identity, a_id) = new_device().await;
+    let mut a = worker::connect_viewer(&server(), &a_identity, &a_id, &host_id).await.unwrap();
+    let mut host_a = tokio::time::timeout(wait, host.next_session()).await.unwrap().unwrap();
+    let (b_identity, b_id) = new_device().await;
+    let mut b = worker::connect_viewer(&server(), &b_identity, &b_id, &host_id).await.expect("a second viewer gets in");
+    let mut host_b = tokio::time::timeout(wait, host.next_session()).await.unwrap().unwrap();
+    assert_eq!(host_a.peer.as_ref().unwrap().device_id, a_id);
+    assert_eq!(host_b.peer.as_ref().unwrap().device_id, b_id);
+
+    let offer = |s: &str| PeerMessage::Offer { sdp: s.into(), ice_restart: false };
+    host_b.tx.send(offer("to b")).unwrap();
+    host_a.tx.send(offer("to a")).unwrap();
+    assert_eq!(tokio::time::timeout(wait, a.rx.recv()).await.unwrap(), Some(offer("to a")));
+    assert_eq!(tokio::time::timeout(wait, b.rx.recv()).await.unwrap(), Some(offer("to b")));
+    b.tx.send(PeerMessage::Answer { sdp: "from b".into() }).unwrap();
+    assert_eq!(tokio::time::timeout(wait, host_b.rx.recv()).await.unwrap(), Some(PeerMessage::Answer { sdp: "from b".into() }));
+    assert!(tokio::time::timeout(Duration::from_millis(300), host_a.rx.recv()).await.is_err(), "a's link got b's message");
+
+    // The host ending a's session ends a alone.
+    drop(host_a);
+    assert_eq!(tokio::time::timeout(wait, a.rx.recv()).await.unwrap(), None, "a was not told");
+    host_b.tx.send(offer("still b")).unwrap();
+    assert_eq!(tokio::time::timeout(wait, b.rx.recv()).await.unwrap(), Some(offer("still b")));
 }

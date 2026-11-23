@@ -171,6 +171,7 @@ async fn a_session_works_with_only_relayed_candidates() {
             identity: std::sync::Arc::new(addesk_core::identity::DeviceIdentity::ephemeral().unwrap()),
             peer_check: addesk_core::auth::accept_any_peer(),
             approval: None,
+            login: None,
         },
     ));
     let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -190,6 +191,7 @@ async fn a_session_works_with_only_relayed_candidates() {
             network_change_rx: net_rx,
             identity: std::sync::Arc::new(addesk_core::identity::DeviceIdentity::ephemeral().unwrap()),
             peer_check: addesk_core::auth::accept_any_peer(),
+            login: None,
         },
     ));
     tokio::spawn(async move {

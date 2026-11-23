@@ -150,12 +150,62 @@ pub enum ClientMessage {
         device_id: DeviceId,
         #[serde(with = "b64")]
         signature: [u8; 64],
+        /// Host only (phase 6): this host takes several viewers at once. Every
+        /// message between it and the server then names the viewer's
+        /// [`SessionTag`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        multi_viewer: bool,
     },
-    /// A message for the other end of the session.
-    Relay { payload: PeerMessage },
-    /// Host only: its session with the current viewer is over. The server
-    /// tells the viewer (`peer_left`) and frees the slot for the next one.
-    EndSession,
+    /// A message for the other end of the session. A multi-viewer host names
+    /// the viewer's session; everyone else leaves it out.
+    Relay {
+        payload: PeerMessage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionTag>,
+    },
+    /// Host only: its session with the current viewer (or, for a multi-viewer
+    /// host, the named one) is over. The server tells the viewer (`peer_left`)
+    /// and frees the slot for the next one.
+    EndSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionTag>,
+    },
+}
+
+/// Names one viewer's session with a multi-viewer host (phase 6): 1 to 32
+/// characters of `A-Z a-z 0-9 _ -`. The server makes them up.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionTag(String);
+
+impl SessionTag {
+    pub fn new(s: &str) -> Result<Self, String> {
+        let ok = (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if ok { Ok(Self(s.to_string())) } else { Err(format!("not a session tag: {s:?}")) }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SessionTag {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::new(&s)
+    }
+}
+
+impl From<SessionTag> for String {
+    fn from(t: SessionTag) -> String {
+        t.0
+    }
+}
+
+impl fmt::Display for SessionTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Messages from the server to a device over the WebSocket.
@@ -176,11 +226,26 @@ pub enum ServerMessage {
     /// has a TURN key (none in local testing), and who the other end is:
     /// its ID and device key, which it must prove it holds inside the
     /// session (phase 4).
-    PeerJoined { ice_servers: Vec<IceServer>, peer: PeerInfo },
-    /// The other end of the session left.
-    PeerLeft,
-    /// A message from the other end of the session, passed through unchanged.
-    Relay { payload: PeerMessage },
+    /// To a multi-viewer host, `session` names the new viewer's session.
+    PeerJoined {
+        ice_servers: Vec<IceServer>,
+        peer: PeerInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionTag>,
+    },
+    /// The other end of the session left (to a multi-viewer host: the viewer
+    /// of the named session).
+    PeerLeft {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionTag>,
+    },
+    /// A message from the other end of the session, passed through unchanged
+    /// (to a multi-viewer host: from the viewer of the named session).
+    Relay {
+        payload: PeerMessage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionTag>,
+    },
     /// Something went wrong. The server closes the connection after this
     /// unless the code says otherwise ([`ErrorCode::closes`]).
     Error { code: ErrorCode, message: String },
@@ -373,17 +438,59 @@ mod tests {
 
     fn examples() -> BTreeMap<&'static str, Any> {
         use Any::*;
-        let relay = |p| Client(ClientMessage::Relay { payload: p });
+        let relay = |p| Client(ClientMessage::Relay { payload: p, session: None });
+        let tag = || Some(SessionTag::new("s-Ab3_x9").unwrap());
         let mut m = BTreeMap::new();
         m.insert("register_request", RegisterRequest(super::RegisterRequest { public_key: seq(1) }));
         m.insert("register_response", RegisterResponse(super::RegisterResponse { device_id: id("123456789") }));
         m.insert(
             "hello_host",
-            Client(ClientMessage::Hello { role: SignalRole::Host, device_id: id("123456789"), signature: seq(100) }),
+            Client(ClientMessage::Hello {
+                role: SignalRole::Host,
+                device_id: id("123456789"),
+                signature: seq(100),
+                multi_viewer: false,
+            }),
         );
         m.insert(
             "hello_viewer",
-            Client(ClientMessage::Hello { role: SignalRole::Viewer, device_id: id("987654321"), signature: seq(200) }),
+            Client(ClientMessage::Hello {
+                role: SignalRole::Viewer,
+                device_id: id("987654321"),
+                signature: seq(200),
+                multi_viewer: false,
+            }),
+        );
+        m.insert(
+            "hello_host_multi",
+            Client(ClientMessage::Hello {
+                role: SignalRole::Host,
+                device_id: id("123456789"),
+                signature: seq(100),
+                multi_viewer: true,
+            }),
+        );
+        m.insert(
+            "relay_answer_tagged",
+            Client(ClientMessage::Relay { payload: PeerMessage::Answer { sdp: "v=0\r\n".into() }, session: tag() }),
+        );
+        m.insert("end_session_tagged", Client(ClientMessage::EndSession { session: tag() }));
+        m.insert(
+            "peer_joined_tagged",
+            Server(ServerMessage::PeerJoined {
+                ice_servers: vec![IceServer {
+                    urls: vec!["stun:stun.cloudflare.com:3478".into()],
+                    username: None,
+                    credential: None,
+                }],
+                peer: PeerInfo { device_id: id("987654321"), public_key: seq(10) },
+                session: tag(),
+            }),
+        );
+        m.insert("peer_left_tagged", Server(ServerMessage::PeerLeft { session: tag() }));
+        m.insert(
+            "server_relay_tagged",
+            Server(ServerMessage::Relay { payload: PeerMessage::Offer { sdp: "v=0\r\n".into(), ice_restart: false }, session: tag() }),
         );
         m.insert(
             "relay_offer",
@@ -398,7 +505,7 @@ mod tests {
             }),
         );
         m.insert("relay_end_of_candidates", relay(PeerMessage::EndOfCandidates));
-        m.insert("end_session", Client(ClientMessage::EndSession));
+        m.insert("end_session", Client(ClientMessage::EndSession { session: None }));
         m.insert("relay_pake", relay(PeerMessage::Pake { message: vec![0xff, 0x00, 0x10, 0x20, 0xfb] }));
         m.insert("challenge", Server(ServerMessage::Challenge { version: SIGNAL_VERSION, nonce: seq(0) }));
         m.insert("welcome", Server(ServerMessage::Welcome));
@@ -411,6 +518,7 @@ mod tests {
                     credential: None,
                 }],
                 peer: PeerInfo { device_id: id("987654321"), public_key: seq(10) },
+                session: None,
             }),
         );
         m.insert(
@@ -428,12 +536,13 @@ mod tests {
                     },
                 ],
                 peer: PeerInfo { device_id: id("123456789"), public_key: seq(20) },
+                session: None,
             }),
         );
-        m.insert("peer_left", Server(ServerMessage::PeerLeft));
+        m.insert("peer_left", Server(ServerMessage::PeerLeft { session: None }));
         m.insert(
             "server_relay_answer",
-            Server(ServerMessage::Relay { payload: PeerMessage::Answer { sdp: "v=0\r\n".into() } }),
+            Server(ServerMessage::Relay { payload: PeerMessage::Answer { sdp: "v=0\r\n".into() }, session: None }),
         );
         m.insert(
             "error_host_offline",
@@ -539,7 +648,7 @@ mod tests {
 
         // The signature also travels as base64url in a Hello.
         let hello: ClientMessage = serde_json::from_value(f["hello"].clone()).unwrap();
-        let ClientMessage::Hello { signature, device_id, role: r } = hello else { panic!("not a hello") };
+        let ClientMessage::Hello { signature, device_id, role: r, .. } = hello else { panic!("not a hello") };
         assert_eq!((device_id, r), (device.clone(), role));
         assert_eq!(signature, sig.to_bytes());
         let vk = VerifyingKey::from_bytes(&key.verifying_key().to_bytes()).unwrap();

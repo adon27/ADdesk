@@ -15,6 +15,9 @@ slint::include_modules!();
 mod account_cli;
 mod app;
 mod bitrate;
+// Phase 6: the session broker (own sessions), Linux only.
+#[cfg(target_os = "linux")]
+mod broker;
 mod connect;
 mod stats;
 
@@ -71,7 +74,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "probe-host" => run_host_app(HostMode::ProbeLan, None),
         "view" => {
             // An ADdesk ID ("123 456 789", quoted, or 123456789) or a LAN IP.
-            let target = target_arg(2, "usage: addesk-desktop view <ID or host-ip>");
+            // With `--login ACCOUNT`, an own session on a session broker.
+            let target = target_arg(2, "usage: addesk-desktop view <ID or host-ip> [--login ACCOUNT]");
             run_view_app(target)
         }
         "view-snapshot" => {
@@ -81,17 +85,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // With `--type TEXT`, it first types TEXT and Enter on the host
             // through the input channel and saves the picture 2 s later: a
             // headless check that input arrives and the picture follows.
-            let usage = "usage: addesk-desktop view-snapshot <ID or host-ip> [path] [--type TEXT]";
+            // With `--login ACCOUNT`, an own session on a session broker.
+            let usage = "usage: addesk-desktop view-snapshot <ID or host-ip> [path] [--type TEXT] [--login ACCOUNT]";
             let target = target_arg(2, usage);
             let args: Vec<String> = std::env::args().collect();
             let typed = args.iter().position(|a| a == "--type").map(|i| args.get(i + 1).cloned().unwrap_or_default());
             let path = args
                 .get(3)
-                .filter(|a| *a != "--type")
+                .filter(|a| !a.starts_with("--"))
                 .cloned()
                 .unwrap_or_else(|| "view-snapshot.png".to_string());
             run_view_snapshot(target, &path, typed)
         }
+        // Phase 6: the session broker (root, Linux): own desktops for accounts.
+        #[cfg(target_os = "linux")]
+        "broker" => broker::run(std::env::args().skip(2).collect()),
+        #[cfg(target_os = "linux")]
+        "session-helper" => broker::session_helper(std::env::args().skip(2).collect()),
         "inject-selftest" => run_inject_selftest(),
         // Renders one app screen with sample data to a PNG (checking the look).
         "ui-snapshot" => {
@@ -220,6 +230,28 @@ fn viewer_password() -> std::io::Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_string())
+}
+
+/// Phase 6: `--login ACCOUNT` on the command line asks the host (a session
+/// broker) for that account's own desktop. The account's password comes from
+/// `ADDESK_LOGIN_PASSWORD`, or is asked for on the console without echo.
+fn login_arg() -> Result<Option<addesk_core::transport::Login>, Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(i) = args.iter().position(|a| a == "--login") else { return Ok(None) };
+    let user = args.get(i + 1).filter(|u| !u.starts_with("--")).ok_or("--login needs an account name")?.clone();
+    let password = match std::env::var("ADDESK_LOGIN_PASSWORD") {
+        Ok(p) if !p.is_empty() => p,
+        _ => rpassword::prompt_password(format!("Password for {user} on the other device: "))?,
+    };
+    Ok(Some(addesk_core::transport::Login { user, password: zeroize::Zeroizing::new(password) }))
+}
+
+/// The viewer's credentials: an own-session login, or the connection password.
+fn viewer_credentials() -> Result<(String, Option<addesk_core::transport::Login>), Box<dyn std::error::Error>> {
+    match login_arg()? {
+        Some(login) => Ok((String::new(), Some(login))),
+        None => Ok((viewer_password()?, None)),
+    }
 }
 
 /// A viewer session: reaches the host (by ID through the Worker, or by IP on
@@ -640,6 +672,7 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
                 Ok(())
             })
         },
+        login: None,
     };
 
     let transport = move || -> Result<(), String> {
@@ -1224,8 +1257,8 @@ fn capture_encode_loop<S: addesk_capture::resilient::CaptureSource>(
 /// Runs the viewer from the command line (`view`): asks for the password,
 /// opens the session window and returns when it closes.
 fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Error>> {
-    let password = viewer_password()?;
-    let _session = open_session(host_ip, password, std::rc::Rc::new(|| {
+    let (password, login) = viewer_credentials()?;
+    let _session = open_session(host_ip, password, login, std::rc::Rc::new(|| {
         let _ = slint::quit_event_loop();
     }))?;
     slint::run_event_loop_until_quit()?;
@@ -1240,6 +1273,7 @@ fn run_view_app(host_ip: connect::Target) -> Result<(), Box<dyn std::error::Erro
 pub(crate) fn open_session(
     host_ip: connect::Target,
     password: String,
+    login: Option<addesk_core::transport::Login>,
     on_close: std::rc::Rc<dyn Fn()>,
 ) -> Result<MainWindow, Box<dyn std::error::Error>> {
     let target = host_ip.clone();
@@ -1377,6 +1411,7 @@ pub(crate) fn open_session(
                     network_change_rx: watch_network(local_ip),
                     identity: device_identity.clone(),
                     peer_check,
+                    login,
                 },
             );
             let result = rt.block_on(async move {
@@ -1536,7 +1571,7 @@ fn run_view_snapshot(
     path: &str,
     typed: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let password = viewer_password()?;
+    let (password, login) = viewer_credentials()?;
     let target = host_ip.clone();
     let device_identity = connect::identity()?;
     use addesk_codec::{H264Decoder, VideoDecoder};
@@ -1637,6 +1672,7 @@ fn run_view_snapshot(
                 network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
                 identity: device_identity.clone(),
                 peer_check: connect::peer_check("viewer", "host"),
+                login,
             },
         )) {
             eprintln!("view-snapshot: {e}");
@@ -1854,6 +1890,7 @@ fn run_latency_probe(host_ip: connect::Target) -> Result<(), Box<dyn std::error:
                 network_change_rx: tokio::sync::mpsc::unbounded_channel().1,
                 identity: device_identity.clone(),
                 peer_check: connect::peer_check("viewer", "host"),
+                login: None,
             },
         )) {
             eprintln!("probe: connection ended: {e}");

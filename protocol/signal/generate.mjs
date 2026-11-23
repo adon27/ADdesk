@@ -45,6 +45,14 @@ const messages = {
   relay_end_of_candidates: { as: "client", json: relay({ kind: "end_of_candidates" }) },
   relay_pake: { as: "client", json: relay({ kind: "pake", message: b64([0xff, 0x00, 0x10, 0x20, 0xfb]) }) },
   end_session: { as: "client", json: { type: "end_session" } },
+  // Phase 6: a host that takes several viewers at once. Its hello says so, and
+  // every message between it and the server names the viewer's session.
+  hello_host_multi: {
+    as: "client",
+    json: { type: "hello", role: "host", device_id: "123456789", signature: b64(seq(64, 100)), multi_viewer: true },
+  },
+  relay_answer_tagged: { as: "client", json: { ...relay({ kind: "answer", sdp: "v=0\r\n" }), session: "s-Ab3_x9" } },
+  end_session_tagged: { as: "client", json: { type: "end_session", session: "s-Ab3_x9" } },
   challenge: { as: "server", json: { type: "challenge", version: 1, nonce: b64(seq(32, 0)) } },
   welcome: { as: "server", json: { type: "welcome" } },
   peer_joined: {
@@ -71,6 +79,20 @@ const messages = {
     },
   },
   peer_left: { as: "server", json: { type: "peer_left" } },
+  peer_joined_tagged: {
+    as: "server",
+    json: {
+      type: "peer_joined",
+      ice_servers: [{ urls: ["stun:stun.cloudflare.com:3478"] }],
+      peer: { device_id: "987654321", public_key: b64(seq(32, 10)) },
+      session: "s-Ab3_x9",
+    },
+  },
+  peer_left_tagged: { as: "server", json: { type: "peer_left", session: "s-Ab3_x9" } },
+  server_relay_tagged: {
+    as: "server",
+    json: { type: "relay", payload: { kind: "offer", sdp: "v=0\r\n" }, session: "s-Ab3_x9" },
+  },
   server_relay_answer: { as: "server", json: { type: "relay", payload: { kind: "answer", sdp: "v=0\r\n" } } },
   error_host_offline: {
     as: "server",
@@ -103,6 +125,14 @@ const invalid = {
   peer_joined_short_key: { as: "server", json: { type: "peer_joined", ice_servers: [], peer: { device_id: "987654321", public_key: b64(seq(31, 10)) } } },
   challenge_short_nonce: { as: "server", json: { type: "challenge", version: 1, nonce: b64(seq(16, 0)) } },
   // Inside a relay payload, so only the receiving client checks it.
+  multi_viewer_not_bool: {
+    as: "client",
+    json: { type: "hello", role: "host", device_id: "123456789", signature: b64(seq(64, 0)), multi_viewer: "yes" },
+  },
+  session_empty: { as: "client", json: { type: "end_session", session: "" } },
+  session_bad_characters: { as: "client", json: { ...relay({ kind: "end_of_candidates" }), session: "a b" } },
+  session_too_long: { as: "client", json: { type: "end_session", session: "s".repeat(33) } },
+  session_as_number: { as: "client", json: { type: "end_session", session: 7 } },
   pake_too_long: { as: "client", worker: false, json: relay({ kind: "pake", message: b64(new Uint8Array(1025)) }) },
 };
 

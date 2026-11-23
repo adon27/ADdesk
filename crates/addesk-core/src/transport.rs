@@ -87,6 +87,46 @@ pub struct HostHandles {
     /// UI 2: ask the person at the host before a viewer that gave the right
     /// password may start (`None`: the password alone is enough).
     pub approval: Option<Approval>,
+    /// Phase 6: this host is a session broker. Viewers log in to an account
+    /// (`SessionLogin`) instead of giving the connection password, and the
+    /// handler returns that account's own pipeline. `None`: a shared-screen
+    /// host, which refuses logins.
+    pub login: Option<LoginHandler>,
+}
+
+/// A viewer's login to an account on a session broker (phase 6).
+pub struct LoginRequest {
+    pub user: String,
+    pub password: zeroize::Zeroizing<String>,
+    /// The verified device key of the viewer, and its ID as the server named it.
+    pub viewer_key: [u8; 32],
+    pub viewer_id: Option<String>,
+}
+
+/// What a session broker hands the transport once a login succeeds: the
+/// account's own desktop, captured and encoded, and where its input goes.
+pub struct SessionPipeline {
+    pub video_rx: mpsc::Receiver<Vec<u8>>,
+    pub force_keyframe_tx: mpsc::UnboundedSender<()>,
+    pub input_tx: mpsc::UnboundedSender<InputEvent>,
+    pub estimate_tx: tokio::sync::watch::Sender<u32>,
+    pub control_out_rx: mpsc::UnboundedReceiver<ControlMessage>,
+    pub screen_size: (u32, u32),
+}
+
+/// Checks a login and starts (or finds) the account's desktop. `None` on the
+/// channel, or a dropped sender, is a refusal; the viewer is not told why.
+pub type LoginHandler =
+    std::sync::Arc<dyn Fn(LoginRequest) -> tokio::sync::oneshot::Receiver<Option<SessionPipeline>> + Send + Sync>;
+
+/// How long a login may take, desktop start included (both ends).
+pub const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// A login on the viewer side: the account on the host, and its password.
+#[derive(Clone)]
+pub struct Login {
+    pub user: String,
+    pub password: zeroize::Zeroizing<String>,
 }
 
 /// Asks the person at the host whether to let a viewer in. The answer comes
@@ -134,6 +174,9 @@ pub struct ViewerHandles {
     pub identity: std::sync::Arc<crate::identity::DeviceIdentity>,
     /// The app's say on the host once its proof checks out.
     pub peer_check: PeerCheck,
+    /// Phase 6: log in to an account on the host for its own desktop,
+    /// instead of the connection password (`password` is then unused).
+    pub login: Option<Login>,
 }
 
 /// Network statistics the viewer reports for its overlay.
@@ -172,6 +215,11 @@ pub enum TransportError {
     Identity(String),
     /// The person at the host said no, or did not answer in time (UI 2).
     Declined,
+    /// Viewer: the host refused the login (wrong name or password, or the
+    /// account may not log in remotely); try again after this long.
+    LoginFailed { retry_after: std::time::Duration },
+    /// The other end does not offer what was asked, with its reason.
+    ModeUnavailable(String),
 }
 
 impl std::fmt::Display for TransportError {
@@ -196,6 +244,15 @@ impl std::fmt::Display for TransportError {
             TransportError::AuthFailed => write!(f, "the viewer did not pass the password check"),
             TransportError::Identity(why) => write!(f, "{why}"),
             TransportError::Declined => write!(f, "the person at the other device did not accept the connection"),
+            TransportError::LoginFailed { retry_after } if retry_after.as_secs() >= 2 => write!(
+                f,
+                "the login was refused (wrong name or password, or this account may not log in remotely); try again in {} s",
+                retry_after.as_secs()
+            ),
+            TransportError::LoginFailed { .. } => {
+                write!(f, "the login was refused (wrong name or password, or this account may not log in remotely)")
+            }
+            TransportError::ModeUnavailable(why) => write!(f, "{why}"),
             TransportError::ConnectionLost => {
                 write!(f, "the connection dropped and did not come back within {} s", RECONNECT_GRACE.as_secs())
             }
@@ -517,7 +574,7 @@ pub async fn run_host(
 pub async fn run_host_session(
     mut signal: SignalLink,
     advertise_ip: IpAddr,
-    screen_size: (u32, u32),
+    mut screen_size: (u32, u32),
     handles: &mut HostHandles,
 ) -> Result<(), TransportError> {
     install_crypto();
@@ -612,6 +669,19 @@ pub async fn run_host_session(
     // when no answer counts as no), and whether they said no.
     let mut approval: Option<(tokio::sync::oneshot::Receiver<bool>, Instant)> = None;
     let mut declined = false;
+    // Phase 6: a login the broker is checking (its answer, the counted
+    // attempt, and when no answer counts as a refusal).
+    let mut login_wait: Option<(tokio::sync::oneshot::Receiver<Option<SessionPipeline>>, PendingAttempt, Instant)> = None;
+    let viewer_id = signal.peer.as_ref().map(|p| p.device_id.to_string());
+    // The viewer asked for what this host does not offer.
+    macro_rules! mode_unavailable {
+        ($why:expr) => {{
+            let reason: String = $why.into();
+            tracing::info!("host: {reason}");
+            send_control(&mut rtc, control_cid, &ControlMessage::ModeUnavailable { reason });
+            closing = Some(Instant::now() + LINGER);
+        }};
+    }
 
     // The session starts: tell the viewer, and send from a fresh key frame.
     macro_rules! start_session {
@@ -724,6 +794,36 @@ pub async fn run_host_session(
                                         closing = Some(Instant::now() + LINGER);
                                     }
                                 }
+                            }
+                            // Phase 6: the two modes, each refused by the other kind of host.
+                            ControlMessage::PakeStart { .. } if handles.login.is_some() => {
+                                mode_unavailable!("this device offers own sessions only: log in with an account on it");
+                            }
+                            ControlMessage::SessionLogin { .. } if handles.login.is_none() => {
+                                mode_unavailable!("this device shares its screen; it does not offer own sessions");
+                            }
+                            ControlMessage::SessionLogin { .. } if !peer_verified => {
+                                send_control(&mut rtc, control_cid, &ControlMessage::Bye);
+                                identity_error = Some("the viewer did not prove its identity".into());
+                                closing = Some(Instant::now() + LINGER);
+                            }
+                            ControlMessage::SessionLogin { user, password } if !authed && login_wait.is_none() => {
+                                let password = zeroize::Zeroizing::new(password);
+                                let now = Instant::now();
+                                if let Err(wait) = handles.auth.check_attempt(&viewer_key, now) {
+                                    tracing::info!("host: login attempt refused; next allowed in {wait:?}");
+                                    handles.auth.report(AuthEvent::Refused { retry_after: wait });
+                                    send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(wait) });
+                                    closing = Some(now + LINGER);
+                                    continue;
+                                }
+                                let (failures, retry_after) = handles.auth.count_attempt(&viewer_key, now);
+                                let attempt =
+                                    PendingAttempt { auth: handles.auth.clone(), failures, retry_after, resolved: false };
+                                tracing::info!("host: login to account {user:?}; checking");
+                                let handler = handles.login.as_ref().expect("checked above");
+                                let request = LoginRequest { user, password, viewer_key, viewer_id: viewer_id.clone() };
+                                login_wait = Some((handler(request), attempt, now + LOGIN_TIMEOUT));
                             }
                             ControlMessage::PakeStart { .. } if !peer_verified => {
                                 send_control(&mut rtc, control_cid, &ControlMessage::Bye);
@@ -871,10 +971,21 @@ pub async fn run_host_session(
         }
         // While the person at the host is asked, their time limit applies
         // instead of the password check's.
-        let auth_deadline = connected_at.filter(|_| !authed && approval.is_none() && !declined).map(|t| t + AUTH_TIMEOUT);
+        let auth_deadline = connected_at
+            .filter(|_| !authed && approval.is_none() && login_wait.is_none() && !declined)
+            .map(|t| t + AUTH_TIMEOUT);
         if auth_deadline.is_some_and(|t| now >= t) {
             tracing::info!("host: no password check within {AUTH_TIMEOUT:?}");
             return Err(TransportError::AuthFailed);
+        }
+        // The broker took too long to answer a login: a refusal.
+        let login_deadline = login_wait.as_ref().map(|(_, _, t)| *t);
+        if login_deadline.is_some_and(|t| now >= t) && closing.is_none() {
+            tracing::warn!("host: the login was not answered within {LOGIN_TIMEOUT:?}");
+            let (_, attempt, _) = login_wait.take().expect("checked");
+            send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(attempt.retry_after) });
+            closing = Some(now + LINGER);
+            continue;
         }
         let approval_deadline = approval.as_ref().map(|(_, t)| *t);
         if approval_deadline.is_some_and(|t| now >= t) && closing.is_none() {
@@ -904,6 +1015,7 @@ pub async fn run_host_session(
             (!connected).then_some(deadline),
             auth_deadline,
             approval_deadline,
+            login_deadline,
             closing,
             gatherer.next_timeout(now),
             give_up,
@@ -932,6 +1044,35 @@ pub async fn run_host_session(
                     start_session!();
                 } else {
                     decline!();
+                }
+            }
+            // The broker's answer to a login (phase 6).
+            answer = async { (&mut login_wait.as_mut().expect("checked").0).await }, if login_wait.is_some() && closing.is_none() => {
+                let (_, mut attempt, _) = login_wait.take().expect("checked");
+                match answer {
+                    Ok(Some(p)) => {
+                        attempt.resolved = true;
+                        handles.auth.clear_attempts(&viewer_key);
+                        handles.auth.report(AuthEvent::Accepted);
+                        tracing::info!("host: login accepted; the account's desktop is {}x{}", p.screen_size.0, p.screen_size.1);
+                        // This viewer's own pipeline from now on.
+                        handles.video_rx = p.video_rx;
+                        handles.force_keyframe_tx = p.force_keyframe_tx;
+                        handles.input_tx = p.input_tx;
+                        handles.estimate_tx = p.estimate_tx;
+                        handles.control_out_rx = p.control_out_rx;
+                        screen_size = p.screen_size;
+                        // As after an approval: no video flowed while the login
+                        // was checked, so start the estimate afresh.
+                        rtc.bwe().reset(Bitrate::bps(initial as u64));
+                        start_session!();
+                    }
+                    _ => {
+                        tracing::info!("host: login refused");
+                        send_control(&mut rtc, control_cid, &ControlMessage::AuthFailed { retry_after_ms: millis(attempt.retry_after) });
+                        closing = Some(Instant::now() + LINGER);
+                        drop(attempt); // reports the failure
+                    }
                 }
             }
             msg = signal.rx.recv(), if signal_open => match msg {
@@ -1114,6 +1255,8 @@ pub async fn run_viewer(
     let mut peer_verified = false;
     // This viewer sent its PakeConfirm: only then can a real AuthOk come.
     let mut confirm_sent = false;
+    // Phase 6: this viewer sent its own-session login.
+    let mut login_sent = false;
     // UI 2: the host is asking its user; wait for the answer until then.
     let mut approval_until: Option<Instant> = None;
     // From the password check until the first key frame arrives: when to ask
@@ -1160,12 +1303,17 @@ pub async fn run_viewer(
                     Event::ChannelOpen(id, label) if label == MOVES_LABEL => moves_cid = Some(id),
                     Event::ChannelOpen(id, label) if label == CONTROL_LABEL => {
                         control_cid = Some(id);
-                        let (pake, msg) = ViewerPake::start(&handles.password);
-                        viewer_pake = Some(pake);
                         if let Some(proof) = identity_proof(&mut rtc, false, &handles.identity) {
                             send_control(&mut rtc, id, &proof);
                         }
-                        send_control(&mut rtc, id, &ControlMessage::PakeStart { msg });
+                        // An own-session login waits for the host's proof (below);
+                        // the password check can start at once, as it gives
+                        // nothing away to the wrong host.
+                        if handles.login.is_none() {
+                            let (pake, msg) = ViewerPake::start(&handles.password);
+                            viewer_pake = Some(pake);
+                            send_control(&mut rtc, id, &ControlMessage::PakeStart { msg });
+                        }
                     }
                     Event::PeerStats(s) => {
                         // PeerStats.rtt comes from congestion feedback, which
@@ -1221,6 +1369,16 @@ pub async fn run_viewer(
                                     Ok(p) => {
                                         peer_verified = true;
                                         tracing::info!("viewer: host identity verified; safety number {}", p.safety_number);
+                                        // Only now, to the device it proved to be.
+                                        if let (Some(login), Some(cid)) = (&handles.login, control_cid) {
+                                            tracing::info!("viewer: logging in to account {:?}", login.user);
+                                            let msg = ControlMessage::SessionLogin {
+                                                user: login.user.clone(),
+                                                password: login.password.to_string(),
+                                            };
+                                            send_control(&mut rtc, cid, &msg);
+                                            login_sent = true;
+                                        }
                                     }
                                     Err(why) => {
                                         tracing::warn!("viewer: refusing the host: {why}");
@@ -1271,7 +1429,7 @@ pub async fn run_viewer(
                                 // Only after the host proved its identity and this
                                 // viewer completed the password check. A host that
                                 // just says "accepted" is refused (review finding 1).
-                                if peer_verified && confirm_sent && viewer_pake.is_none() {
+                                if peer_verified && ((confirm_sent && viewer_pake.is_none()) || login_sent) {
                                     authed = true;
                                     tracing::info!("viewer: password accepted");
                                     // A safeguard: video (RTP) and this message
@@ -1296,7 +1454,9 @@ pub async fn run_viewer(
                             }
                             ControlMessage::AuthFailed { retry_after_ms } => {
                                 let retry_after = std::time::Duration::from_millis(retry_after_ms as u64);
-                                return Err(if viewer_pake.is_some() {
+                                return Err(if handles.login.is_some() {
+                                    TransportError::LoginFailed { retry_after }
+                                } else if viewer_pake.is_some() {
                                     // Refused before the check even ran.
                                     TransportError::AuthRefused { retry_after }
                                 } else {
@@ -1313,6 +1473,10 @@ pub async fn run_viewer(
                             ControlMessage::Declined if !authed => {
                                 tracing::info!("viewer: the person at the host did not accept");
                                 return Err(TransportError::Declined);
+                            }
+                            ControlMessage::ModeUnavailable { reason } if !authed => {
+                                tracing::info!("viewer: {reason}");
+                                return Err(TransportError::ModeUnavailable(reason));
                             }
                             // Nothing from the host reaches the app before the check.
                             _ if !authed => {}
@@ -1367,9 +1531,11 @@ pub async fn run_viewer(
                 return Err(closing.take().unwrap().1);
             }
         }
+        // A login may start a whole desktop first, so it gets longer.
+        let auth_limit = if handles.login.is_some() { LOGIN_TIMEOUT + AUTH_TIMEOUT } else { AUTH_TIMEOUT };
         let auth_deadline = match approval_until {
             Some(t) if !authed => Some(t),
-            _ => connected_at.filter(|_| !authed).map(|t| t + AUTH_TIMEOUT),
+            _ => connected_at.filter(|_| !authed).map(|t| t + auth_limit),
         };
         if closing.is_none() && auth_deadline.is_some_and(|t| now >= t) {
             return Err(TransportError::AuthFailed);
@@ -1708,6 +1874,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: None,
+                login: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1726,6 +1893,7 @@ mod tests {
                 network_change_rx: mpsc::unbounded_channel().1,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -1823,6 +1991,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: Some(Approval { ask, timeout }),
+                login: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1840,6 +2009,7 @@ mod tests {
                 network_change_rx: mpsc::unbounded_channel().1,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
         // The screen: frames all the time, key frames when asked.
@@ -1869,6 +2039,190 @@ mod tests {
             out.controls.push(m);
         }
         out
+    }
+
+    // ---- Phase 6: own sessions (login to an account on a broker) ----
+
+    /// A pretend broker: `alice` / `right` and `bob` / `right` log in, each to
+    /// a desktop of its own size, fed by its own encoder. Counts its calls.
+    fn test_broker(calls: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> LoginHandler {
+        std::sync::Arc::new(move |req: LoginRequest| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let size = match (req.user.as_str(), req.password.as_str()) {
+                ("alice", "right") => Some((320, 240)),
+                ("bob", "right") => Some((160, 128)),
+                _ => None,
+            };
+            let Some((w, h)) = size else {
+                drop(tx); // a refusal
+                return rx;
+            };
+            let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+            let (fk_tx, mut fk_rx) = mpsc::unbounded_channel::<()>();
+            let (estimate_tx, _) = tokio::sync::watch::channel(0u32);
+            tokio::spawn(async move {
+                let mut enc = H264Encoder::new(1_000_000, 30.0).unwrap();
+                let f = solid_frame(w, h);
+                loop {
+                    let key = fk_rx.try_recv().is_ok();
+                    if video_tx.send(enc.encode(&f, key).unwrap().data).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            });
+            let _ = tx.send(Some(SessionPipeline {
+                video_rx,
+                force_keyframe_tx: fk_tx,
+                input_tx: mpsc::unbounded_channel().0,
+                estimate_tx,
+                control_out_rx: mpsc::unbounded_channel().1,
+                screen_size: (w, h),
+            }));
+            rx
+        })
+    }
+
+    struct LoginOutcome {
+        host: Result<(), TransportError>,
+        viewer: Result<(), TransportError>,
+        videos: usize,
+        screen: Option<(u32, u32)>,
+        /// Control messages that reached the host's app (a login among them
+        /// would mean the viewer sent it where it should not have).
+        host_heard: Vec<ControlMessage>,
+    }
+
+    /// One viewer against one host: `broker` makes it a session broker,
+    /// `login` makes the viewer ask for an own session. `lying_host` skips
+    /// its identity proof and says "accepted" at once.
+    async fn login_session(
+        (host_link, viewer_link): (SignalLink, SignalLink),
+        broker: Option<LoginHandler>,
+        login: Option<(&str, &str)>,
+        lying_host: bool,
+        run_for: Duration,
+    ) -> LoginOutcome {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let (_video_tx, video_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (heard_tx, mut heard_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (estimate_tx, _e) = tokio::sync::watch::channel(0u32);
+        let mut auth = HostAuth::new("correct-horse");
+        auth.say_ok_at_once = lying_host;
+        let host = tokio::spawn(run_host(
+            host_link,
+            ip,
+            (64, 64),
+            HostHandles {
+                video_rx,
+                force_keyframe_tx: mpsc::unbounded_channel().0,
+                input_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                control_in_tx: heard_tx,
+                estimate_tx,
+                max_bitrate_bps: 4_000_000,
+                auth,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+                approval: None,
+                login: broker,
+            },
+        ));
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctx, mut crx) = mpsc::unbounded_channel::<ControlMessage>();
+        let viewer = tokio::spawn(run_viewer(
+            viewer_link,
+            ip,
+            ViewerHandles {
+                video_tx: vtx,
+                control_tx: ctx,
+                input_rx: mpsc::unbounded_channel().1,
+                net_tx: mpsc::unbounded_channel().0,
+                control_out_rx: mpsc::unbounded_channel().1,
+                password: "correct-horse".into(),
+                network_change_rx: mpsc::unbounded_channel().1,
+                identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
+                peer_check: crate::auth::accept_any_peer(),
+                login: login.map(|(u, p)| Login { user: u.into(), password: zeroize::Zeroizing::new(p.into()) }),
+            },
+        ));
+        let both = async { (host.await.unwrap(), viewer.await.unwrap()) };
+        let (host, viewer) = match tokio::time::timeout(run_for, both).await {
+            Ok(r) => r,
+            Err(_) => (Ok(()), Ok(())),
+        };
+        let mut out = LoginOutcome { host, viewer, videos: 0, screen: None, host_heard: Vec::new() };
+        while vrx.try_recv().is_ok() {
+            out.videos += 1;
+        }
+        while let Ok(m) = crx.try_recv() {
+            if let ControlMessage::ScreenInfo { width, height } = m {
+                out.screen = Some((width, height));
+            }
+        }
+        while let Ok(m) = heard_rx.try_recv() {
+            out.host_heard.push(m);
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_right_login_gives_that_accounts_own_desktop() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let out = login_session(SignalLink::pair(), Some(test_broker(calls.clone())), Some(("alice", "right")), false, Duration::from_secs(5)).await;
+        assert!(out.viewer.is_ok(), "{:?}", out.viewer.err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(out.screen, Some((320, 240)), "the screen is the account's desktop, not the host's");
+        assert!(out.videos > 0, "the desktop's picture flows");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_login_is_refused_and_nothing_crosses() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let out = login_session(SignalLink::pair(), Some(test_broker(calls)), Some(("alice", "wrong")), false, Duration::from_secs(10)).await;
+        assert!(matches!(out.viewer, Err(TransportError::LoginFailed { .. })), "{:?}", out.viewer);
+        assert!(matches!(out.host, Err(TransportError::AuthFailed)), "{:?}", out.host);
+        assert_eq!(out.videos, 0);
+        assert_eq!(out.screen, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_kind_of_host_refuses_the_other_mode() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // A broker asked for a shared screen.
+        let out = login_session(SignalLink::pair(), Some(test_broker(calls.clone())), None, false, Duration::from_secs(10)).await;
+        assert!(matches!(&out.viewer, Err(TransportError::ModeUnavailable(why)) if why.contains("own sessions only")), "{:?}", out.viewer);
+        assert_eq!(out.videos, 0);
+        // A shared-screen host asked for an own session.
+        let out = login_session(SignalLink::pair(), None, Some(("alice", "right")), false, Duration::from_secs(10)).await;
+        assert!(matches!(&out.viewer, Err(TransportError::ModeUnavailable(why)) if why.contains("does not offer own sessions")), "{:?}", out.viewer);
+        assert_eq!(out.videos, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_password_goes_only_to_a_host_that_proved_itself() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let out = login_session(SignalLink::pair(), Some(test_broker(calls.clone())), Some(("alice", "right")), true, Duration::from_secs(5)).await;
+        assert!(matches!(out.viewer, Err(TransportError::Identity(_))), "{:?}", out.viewer);
+        assert!(
+            !out.host_heard.iter().any(|m| matches!(m, ControlMessage::SessionLogin { .. })),
+            "the login reached a host that never proved its identity"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_viewers_at_once_each_get_only_their_own_desktop() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broker = test_broker(calls.clone());
+        let a = login_session(SignalLink::pair(), Some(broker.clone()), Some(("alice", "right")), false, Duration::from_secs(5));
+        let b = login_session(SignalLink::pair(), Some(broker), Some(("bob", "right")), false, Duration::from_secs(5));
+        let (a, b) = tokio::join!(a, b);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!((a.screen, b.screen), (Some((320, 240)), Some((160, 128))));
+        assert!(a.videos > 0 && b.videos > 0, "both pictures flow ({} and {})", a.videos, b.videos);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1926,6 +2280,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: None,
+                login: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1942,6 +2297,7 @@ mod tests {
                 network_change_rx: mpsc::unbounded_channel().1,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -1992,6 +2348,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: None,
+                login: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2008,6 +2365,7 @@ mod tests {
                 network_change_rx: mpsc::unbounded_channel().1,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
         // The still screen: answers only the third key-frame request.
@@ -2116,6 +2474,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: None,
+                login: None,
             },
         ));
         let (vtx, videos) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2135,6 +2494,7 @@ mod tests {
                 network_change_rx,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -2225,6 +2585,7 @@ mod tests {
                     Ok(())
                 }),
                 approval: None,
+                login: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2245,6 +2606,7 @@ mod tests {
                     vs.lock().unwrap().push(p.clone());
                     viewer_check(p)
                 }),
+                login: None,
             },
         ));
         let feeder = tokio::spawn(async move {
@@ -2452,6 +2814,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: None,
+                login: None,
             },
         ));
         let (vtx, mut vrx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2472,6 +2835,7 @@ mod tests {
                 network_change_rx: mpsc::unbounded_channel().1,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
         tokio::spawn(async move { while vrx.recv().await.is_some() {} });
@@ -2556,6 +2920,7 @@ mod tests {
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
                 approval: None,
+                login: None,
             },
         ));
 
@@ -2580,6 +2945,7 @@ mod tests {
                 network_change_rx: mpsc::unbounded_channel().1,
                 identity: std::sync::Arc::new(crate::identity::DeviceIdentity::ephemeral().unwrap()),
                 peer_check: crate::auth::accept_any_peer(),
+                login: None,
             },
         ));
 

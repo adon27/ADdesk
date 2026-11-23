@@ -1,7 +1,7 @@
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { b64encode } from "../src/protocol";
+import { MAX_VIEWERS, b64encode } from "../src/protocol";
 import { register } from "../src/registry";
 import { HELLO_TIMEOUT_MS } from "../src/room";
 import { STUN_ONLY, iceServers } from "../src/turn";
@@ -228,6 +228,78 @@ describe("sessions", () => {
     expectType(await viewer.nextJson(), "welcome");
     expectType(await viewer.nextJson(), "peer_joined");
     expectType(await fresh.nextJson(), "peer_joined");
+  });
+
+  it("gives a multi-viewer host several viewers, each relayed only within its own session (phase 6)", async () => {
+    const hostDevice = await newDevice();
+    const host = await connect(hostDevice, "host", hostDevice.id, { multi_viewer: true });
+    expectType(await host.nextJson(), "welcome");
+    const join = async () => {
+      const device = await newDevice();
+      const viewer = await connect(device, "viewer", hostDevice.id);
+      expectType(await viewer.nextJson(), "welcome");
+      expectType(await viewer.nextJson(), "peer_joined");
+      const h = await host.nextJson();
+      expectType(h, "peer_joined");
+      expect(h.peer.device_id).toBe(device.id);
+      expect(h.session).toMatch(/^[A-Za-z0-9_-]{12}$/);
+      return { viewer, session: h.session as string };
+    };
+    const a = await join();
+    const b = await join();
+    expect(a.session).not.toBe(b.session);
+
+    // Viewers send as before; the host learns whose it is.
+    a.viewer.send({ type: "relay", payload: { kind: "answer", sdp: "from a" } });
+    expect(await host.nextJson()).toEqual({ type: "relay", payload: { kind: "answer", sdp: "from a" }, session: a.session });
+    b.viewer.send({ type: "relay", payload: { kind: "answer", sdp: "from b" } });
+    expect(await host.nextJson()).toEqual({ type: "relay", payload: { kind: "answer", sdp: "from b" }, session: b.session });
+    // The host names the session; only that viewer gets it, untagged.
+    host.send({ type: "relay", payload: { kind: "offer", sdp: "to b" }, session: b.session });
+    expect(await b.viewer.nextJson()).toEqual({ type: "relay", payload: { kind: "offer", sdp: "to b" } });
+    expect(await a.viewer.quiet()).toBe(true);
+    // An unknown session is no one to relay to, not fatal.
+    host.send({ type: "relay", payload: { kind: "end_of_candidates" }, session: "nobody" });
+    expectType(await host.nextJson(), "error", "no_peer");
+
+    // A viewer leaving ends only its own session.
+    a.viewer.close();
+    expect(await host.nextJson()).toEqual({ type: "peer_left", session: a.session });
+    host.send({ type: "relay", payload: { kind: "offer", sdp: "still b" }, session: b.session });
+    expect(await b.viewer.nextJson()).toEqual({ type: "relay", payload: { kind: "offer", sdp: "still b" } });
+    // So does the host ending one.
+    const c = await join();
+    host.send({ type: "end_session", session: b.session });
+    expectType(await b.viewer.nextJson(), "peer_left");
+    expect((await b.viewer.whenClosed()).code).toBe(1000);
+    expect(await c.viewer.quiet()).toBe(true);
+    host.send({ type: "relay", payload: { kind: "offer", sdp: "to c" }, session: c.session });
+    expect(await c.viewer.nextJson()).toEqual({ type: "relay", payload: { kind: "offer", sdp: "to c" } });
+  });
+
+  it("caps a multi-viewer host at its limit, and holds every connection to its own rules", async () => {
+    const hostDevice = await newDevice();
+    const host = await connect(hostDevice, "host", hostDevice.id, { multi_viewer: true });
+    expectType(await host.nextJson(), "welcome");
+    for (let i = 0; i < MAX_VIEWERS; i++) {
+      const v = await connect(await newDevice(), "viewer", hostDevice.id);
+      expectType(await v.nextJson(), "welcome");
+      expectType(await v.nextJson(), "peer_joined");
+      expectType(await host.nextJson(), "peer_joined");
+    }
+    const over = await connect(await newDevice(), "viewer", hostDevice.id);
+    expectType(await over.nextJson(), "error", "busy");
+    // A multi host must name the session.
+    host.send({ type: "relay", payload: { kind: "end_of_candidates" } });
+    expectType(await host.nextJson(), "error", "bad_request");
+
+    // A plain host may not name one, and a viewer may not ask for several.
+    const plain = await session();
+    plain.host.send({ type: "relay", payload: { kind: "end_of_candidates" }, session: "abc" });
+    expectType(await plain.host.nextJson(), "error", "bad_request");
+    const d = await newDevice();
+    const greedy = await connect(d, "viewer", hostDevice.id, { multi_viewer: true });
+    expectType(await greedy.nextJson(), "error", "bad_request");
   });
 
   it("keeps the session across eviction (hibernation)", async () => {

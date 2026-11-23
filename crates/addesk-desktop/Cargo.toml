@@ -23,6 +23,12 @@ rpassword = "7"
 arboard = { version = "3", default-features = false }
 # UI 2: the app's settings file.
 serde_json = "1"
+# Phase 6: own-session login passwords are wiped after use.
+zeroize = "1"
+
+# Phase 6: the session broker (PAM, accounts, processes).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 # UI 1: hiding the console window when the app starts by double-click.
 [target.'cfg(windows)'.dependencies]

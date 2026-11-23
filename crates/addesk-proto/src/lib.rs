@@ -18,7 +18,9 @@ pub mod signal;
 /// 4: the connection-password check (`Pake*`, `AuthOk`, `AuthFailed`) before
 ///    anything else flows.
 /// 5: each end proves its device identity (`Identity`) before the check.
-pub const PROTOCOL_VERSION: u16 = 6;
+/// 6: the person at the host is asked first (`AwaitingApproval`, `Declined`).
+/// 7: own sessions (`SessionLogin`, `ModeUnavailable`).
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// A mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,6 +102,25 @@ pub enum ControlMessage {
     /// Host -> viewer (protocol 6): the person at the host said no, or did
     /// not answer in time.
     Declined,
+    /// Viewer -> host (protocol 7): log in to this account on the host and
+    /// get its own desktop (phase 6, own session). Sent instead of
+    /// `PakeStart`, and only once the host has proved its identity, so the
+    /// password goes to no one else. Answered with `AuthOk` or `AuthFailed`.
+    SessionLogin { user: String, password: String },
+    /// Host -> viewer (protocol 7): this host does not offer what was asked
+    /// (a session broker asked for a shared screen, or a shared-screen host
+    /// asked for an own session). The host then ends the session.
+    ModeUnavailable { reason: String },
+}
+
+impl ControlMessage {
+    /// Debug output that never shows a login password.
+    pub fn redacted(&self) -> String {
+        match self {
+            ControlMessage::SessionLogin { user, .. } => format!("SessionLogin {{ user: {user:?}, password: <hidden> }}"),
+            other => format!("{other:?}"),
+        }
+    }
 }
 
 /// Encoding and decoding of protocol messages for the data channels.
@@ -129,7 +150,7 @@ mod tests {
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         };
-        assert_eq!(hello, ControlMessage::Hello { protocol_version: 6 });
+        assert_eq!(hello, ControlMessage::Hello { protocol_version: 7 });
     }
 
     #[test]
@@ -162,12 +183,21 @@ mod tests {
             ControlMessage::Identity { public_key: [3; 32], signature: vec![4; 64] },
             ControlMessage::AwaitingApproval { timeout_s: 30 },
             ControlMessage::Declined,
+            ControlMessage::SessionLogin { user: "alice".into(), password: "pä55 word".into() },
+            ControlMessage::ModeUnavailable { reason: "own sessions only".into() },
         ];
         for msg in cases {
             let bytes = wire::encode(&msg).expect("encode");
             let back: ControlMessage = wire::decode(&bytes).expect("decode");
             assert_eq!(msg, back, "round trip changed the message");
         }
+    }
+
+    #[test]
+    fn a_login_is_logged_without_its_password() {
+        let login = ControlMessage::SessionLogin { user: "alice".into(), password: "hunter2-secret".into() };
+        let shown = login.redacted();
+        assert!(shown.contains("alice") && !shown.contains("hunter2"), "{shown}");
     }
 
     #[test]
