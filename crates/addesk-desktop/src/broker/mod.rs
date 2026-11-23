@@ -314,11 +314,26 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        let id = crate::connect::register(&identity).await?;
+        // A service keeps trying: at boot the network (or DNS) may not be up yet.
         let server = crate::connect::server_url();
-        let mut signaling = addesk_core::signal::worker::HostSignaling::connect_multi(&server, identity.clone(), id.clone())
-            .await
-            .map_err(|e| crate::connect::explain(&e, &server))?;
+        let mut wait = Duration::from_secs(2);
+        let (id, mut signaling) = loop {
+            let attempt = async {
+                let id = crate::connect::register(&identity).await?;
+                let s = addesk_core::signal::worker::HostSignaling::connect_multi(&server, identity.clone(), id.clone())
+                    .await
+                    .map_err(|e| crate::connect::explain(&e, &server))?;
+                Ok::<_, String>((id, s))
+            };
+            match attempt.await {
+                Ok(r) => break r,
+                Err(e) => {
+                    eprintln!("ADdesk broker: {e}; trying again in {} s", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                }
+            }
+        };
         println!("ADdesk broker: online via {server}");
         println!("ADdesk broker: ADdesk ID:            {}", id.grouped());
         println!(
