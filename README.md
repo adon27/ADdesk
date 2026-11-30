@@ -1,6 +1,17 @@
 # ADdesk
 
-**Open-source remote desktop for Windows and Linux, written in Rust.** Connect to another computer by its ADdesk ID and control it as if you were sitting in front of it. Sessions are end-to-end encrypted, and both ends prove who they are.
+Open-source remote desktop for Windows and Linux, written in Rust: connect by ID, end-to-end encrypted.
+
+[![CI](https://github.com/adon27/ADdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/adon27/ADdesk/actions/workflows/ci.yml)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-0078D4?style=flat-square&logo=windows&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux-FCC624?style=flat-square&logo=linux&logoColor=black)
+![Status](https://img.shields.io/badge/status-early_development-orange?style=flat-square)
+
+## Overview
+
+Connect to another computer by its ADdesk ID and control it as if you were sitting in front of it. Sessions are end-to-end encrypted, and both ends prove who they are.
 
 On Linux, ADdesk can also give each remote person **their own desktop** on the same machine, while the person at the computer keeps working undisturbed.
 
