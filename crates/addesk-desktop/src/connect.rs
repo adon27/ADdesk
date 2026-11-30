@@ -2,9 +2,10 @@
 //! the signaling Worker, or by IP address on a LAN.
 //!
 //! Settings (environment variables, until there is a settings screen):
-//! - `ADDESK_SERVER`: the Worker's address (default
-//!   [`addesk_core::signal::worker::DEFAULT_SERVER`]); `http://127.0.0.1:8787`
-//!   for a local `wrangler dev`.
+//! - `ADDESK_SERVER`: the signaling server's address; `http://127.0.0.1:8787`
+//!   for a local `wrangler dev`. Without it, the one built in with
+//!   `ADDESK_DEFAULT_SERVER` ([`addesk_core::signal::worker::DEFAULT_SERVER`]);
+//!   builds from source have none.
 //! - `ADDESK_IDENTITY_DIR`: where this device's key lives (default: the
 //!   per-user local data folder). Two copies of the app on one PC need two
 //!   folders, or they are the same device and cannot connect to each other.
@@ -49,12 +50,19 @@ impl std::fmt::Display for Target {
     }
 }
 
-/// The Worker's address.
-pub fn server_url() -> String {
-    std::env::var("ADDESK_SERVER")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| worker::DEFAULT_SERVER.to_string())
+/// The signaling server's address: `ADDESK_SERVER`, else the one built in
+/// (`ADDESK_DEFAULT_SERVER` at build time), else an error that says how to
+/// set one.
+pub fn server_url() -> Result<String, String> {
+    let from_env = std::env::var("ADDESK_SERVER").ok().filter(|s| !s.trim().is_empty());
+    let built_in = worker::DEFAULT_SERVER.filter(|s| !s.trim().is_empty()).map(str::to_string);
+    from_env.or(built_in).ok_or_else(|| {
+        concat!(
+            "no ADdesk signaling server is set. Set ADDESK_SERVER to its address ",
+            "(run your own: see server/README.md), or build with ADDESK_DEFAULT_SERVER set"
+        )
+        .to_string()
+    })
 }
 
 /// Which candidates to offer.
@@ -80,7 +88,7 @@ pub fn identity_dir() -> Result<std::path::PathBuf, String> {
 
 /// Registers this device with the Worker (the same ID every time).
 pub async fn register(identity: &DeviceIdentity) -> Result<DeviceId, String> {
-    let server = server_url();
+    let server = server_url()?;
     worker::register(&server, identity).await.map_err(|e| explain(&e, &server))
 }
 
@@ -106,7 +114,7 @@ pub async fn viewer_link(target: &Target) -> Result<SignalLink, String> {
         Target::Id(id) => {
             let identity = identity()?;
             let own = register(&identity).await?;
-            let server = server_url();
+            let server = server_url()?;
             println!("ADdesk viewer: this device is {}; reaching {} via {server}", own.grouped(), id.grouped());
             worker::connect_viewer(&server, &identity, &own, id).await.map_err(|e| explain(&e, &server))?
         }

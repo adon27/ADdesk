@@ -140,7 +140,7 @@ async fn run_async(args: Vec<String>) -> Result<(), String> {
     };
     let rest = &args[1..];
     let identity = connect::identity()?;
-    let server = connect::server_url();
+    let server = connect::server_url()?;
     let client = AccountClient::new(&server, identity).await.map_err(|e| connect_err(e, &server))?;
     let name = device_name();
 
@@ -265,7 +265,9 @@ fn connect_err(e: AccountClientError, server: &str) -> String {
 
 /// One line for `host` and `view`: which account this device is in.
 pub async fn account_line(identity: std::sync::Arc<addesk_core::identity::DeviceIdentity>, device: DeviceId) -> String {
-    let server = connect::server_url();
+    let Ok(server) = connect::server_url() else {
+        return "account: unknown".into();
+    };
     let Ok(client) = AccountClient::with_device(&server, identity, device) else {
         return "account: unknown".into();
     };

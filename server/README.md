@@ -27,7 +27,7 @@ Needs Node 22 or later. Run in this folder.
 
 ```
 npm install
-npm test                     # 27 tests on workerd
+npm test                     # the tests, on workerd
 npm run types                # regenerate worker-configuration.d.ts (needed by typecheck)
 npm run typecheck
 npm run migrate:local        # create the local D1 table (once)
@@ -38,11 +38,26 @@ node scripts/smoke.mjs https://<worker-url>
 
 `npm install` reports that the install scripts of `esbuild` and `workerd` were not run. Neither is needed: their binaries come from the platform packages (`@esbuild/win32-x64`, `@cloudflare/workerd-windows-64`).
 
+## Deploying your own
+
+ADdesk has no server address built in, so run your own Worker on your Cloudflare account (the free plan is enough to start):
+
+1. Sign in: `npx wrangler login`.
+2. Make the database: `npx wrangler d1 create addesk`, and put the `database_id` it prints into `wrangler.jsonc` in place of the one there.
+3. Create its tables: `npx wrangler d1 migrations apply addesk --remote`.
+4. Set the secrets (below).
+5. Deploy: `npx wrangler deploy`. It prints the Worker's address.
+6. Point ADdesk at it: run it with `ADDESK_SERVER=<that address>`, or build it with `ADDESK_DEFAULT_SERVER=<that address>` to make it the default.
+
 ## Secrets
 
-Set with `wrangler secret put` when deploying (phase 2, task 9), never in `wrangler.jsonc`:
+Set with `wrangler secret put`, never in `wrangler.jsonc`:
 
-- `TURN_KEY_ID`, `TURN_KEY_API_TOKEN`: a Cloudflare Realtime TURN key. Without them, sessions get STUN only. Direct connections still work then; connections through strict NATs that need a relay do not.
+- **Account secrets** (required for accounts): `ACCOUNT_PEPPER` and `SALT_SECRET`, random values set once with `scripts/set-account-secrets.cmd` on Windows, or the same two `wrangler secret put` commands elsewhere.
+  - **Never change them** afterwards: every account password would stop working.
+- **TURN key** (optional): `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`, a Cloudflare Realtime TURN key.
+  - Without them, sessions get STUN only. Direct connections still work, but connections through strict NATs that need a relay do not.
+  - Relayed traffic counts against the account that owns the key.
 
 ## Behaviour worth knowing
 

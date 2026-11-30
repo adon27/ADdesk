@@ -524,7 +524,7 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
 
     // Phase 7: the service's helper gets its permanent password and its
     // request token on stdin, and follows the login screen and UAC prompts.
-    let service_link = if mode == HostMode::Service {
+    let service_link: Option<ServiceLink> = if mode == HostMode::Service {
         #[cfg(not(windows))]
         return Err("host --service is the helper of the Windows service".into());
         #[cfg(windows)]
@@ -715,7 +715,7 @@ fn run_host_app(mode: HostMode, ui: Option<app::HostUi>) -> Result<(), Box<dyn s
                 HostMode::Id | HostMode::Service => {
                     let identity = handles.identity.clone();
                     let id = connect::register(&identity).await?;
-                    let server = connect::server_url();
+                    let server = connect::server_url()?;
                     let account = account_cli::account_line(identity.clone(), id.clone()).await;
                     let signaling = addesk_core::signal::worker::HostSignaling::connect(&server, identity, id.clone())
                         .await

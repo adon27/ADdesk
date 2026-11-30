@@ -8,12 +8,12 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-rpassword = "7"
 
 # Phase 7: the Windows service. It runs as LocalSystem and keeps the host
 # helper (addesk-desktop host --service) running in the console session.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+rpassword = "7"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"

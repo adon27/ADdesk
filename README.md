@@ -57,7 +57,12 @@ Then:
 - **Linux AppImage:** see [docs/linux.md](docs/linux.md). The same page covers the session broker (own desktops).
 - **The Windows service** (unattended access): see [docs/windows-service.md](docs/windows-service.md).
 
-By default the devices meet through the project's public signaling server. To run your own, see [server/README.md](server/README.md) and set `ADDESK_SERVER`.
+**A signaling server is needed for connecting by ID.** ADdesk built from source has no server address built in.
+- **Run your own:** it's a small Cloudflare Worker; see [server/README.md](server/README.md).
+- **Point ADdesk at it:** set `ADDESK_SERVER=https://your-worker.example.workers.dev` when you run ADdesk.
+- **Or build the address in:** set `ADDESK_DEFAULT_SERVER` to it when you build.
+
+Connecting by IP address on a local network (`host-lan`, `view <IP>`) needs no server.
 
 ## Repository layout
 

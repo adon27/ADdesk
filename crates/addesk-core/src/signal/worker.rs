@@ -29,8 +29,11 @@ use addesk_proto::signal::{
 use super::SignalLink;
 use crate::identity::DeviceIdentity;
 
-/// The deployed Worker (phase 2 task 9). Overridden by `ADDESK_SERVER`.
-pub const DEFAULT_SERVER: &str = "https://addesk-signal.adon-dominic.workers.dev";
+/// The signaling server built into this binary, if any: the value of
+/// `ADDESK_DEFAULT_SERVER` when it was compiled. Builds from source have none
+/// and need `ADDESK_SERVER` at run time, so no build reaches someone's server
+/// unless whoever built it chose that server. `ADDESK_SERVER` always wins.
+pub const DEFAULT_SERVER: Option<&str> = option_env!("ADDESK_DEFAULT_SERVER");
 
 /// How long to wait for the server at each step of connecting.
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);

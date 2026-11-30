@@ -315,7 +315,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         // A service keeps trying: at boot the network (or DNS) may not be up yet.
-        let server = crate::connect::server_url();
+        let server = crate::connect::server_url()?;
         let mut wait = Duration::from_secs(2);
         let (id, mut signaling) = loop {
             let attempt = async {

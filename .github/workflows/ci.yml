@@ -26,6 +26,8 @@ jobs:
           cache: npm
           cache-dependency-path: server/package-lock.json
       - run: npm ci
+      # worker-configuration.d.ts is generated, not committed.
+      - run: npm run types
       - run: npm run typecheck
       - run: npm test
 
