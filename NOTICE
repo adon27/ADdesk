@@ -1,0 +1,10 @@
+ADdesk
+Copyright 2026 Adon Dominic
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It depends on third-party open-source components, each under its own
+licence; the full list is in Cargo.lock and server/package-lock.json.
+Video uses OpenH264 (BSD-2-Clause), built from source. Cisco's H.264
+patent licence covers only Cisco's own prebuilt OpenH264 binaries, not
+builds from source.

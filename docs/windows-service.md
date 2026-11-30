@@ -16,13 +16,13 @@ Phase 7: ADdesk keeps working with nobody at the PC, including the login screen,
 
 ## Install (as administrator)
 
-The two programs must sit together in a folder that only administrators can change, so not on a USB disk:
+Build the release binaries (`cargo build --release -p addesk-service -p addesk-desktop`). The two programs must sit together in a folder that only administrators can change, for example:
 
 ```powershell
 New-Item -ItemType Directory -Force "C:\Program Files\ADdesk"
 ```
 ```powershell
-Copy-Item C:\Users\AdOn\addesk-target\release\addesk-service.exe, C:\Users\AdOn\addesk-target\release\addesk-desktop.exe "C:\Program Files\ADdesk\"
+Copy-Item target\release\addesk-service.exe, target\release\addesk-desktop.exe "C:\Program Files\ADdesk\"
 ```
 ```powershell
 & "C:\Program Files\ADdesk\addesk-service.exe" install

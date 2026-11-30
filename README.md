@@ -1,29 +1,85 @@
 # ADdesk
 
-Remote desktop for Windows, Linux and Android. Rust core, Cloudflare Workers for signaling.
+**Open-source remote desktop for Windows and Linux, written in Rust.** Connect to another computer by its ADdesk ID and control it as if you were sitting in front of it. Sessions are end-to-end encrypted, and both ends prove who they are.
 
-Status: Windows host and viewer connect by ADdesk ID over the internet (phases 1-4: WebRTC, password check, device identity, accounts). Linux (X11): host and viewer, as an AppImage (`docs/linux.md`). Started without arguments it opens the app (Home, Session; `docs/ui-tasks.md`). Progress: `docs/progress.md`.
+On Linux, ADdesk can also give each remote person **their own desktop** on the same machine, while the person at the computer keeps working undisturbed.
 
-- Design: [docs/architecture-and-build-plan.md](docs/architecture-and-build-plan.md)
-- Current work: [docs/phase-1-tasks.md](docs/phase-1-tasks.md)
+> **Status: early development.** The core works and is tested, but there is no installer or signed release yet, and parts are still being built (see the [roadmap](docs/roadmap.md)). Expect rough edges and breaking changes.
 
-## Layout
+## What works today
+
+| | Windows | Linux (X11) |
+|---|---|---|
+| View and control another device by ID, over the internet | ✅ | ✅ |
+| Share this device's screen | ✅ | ✅ |
+| Desktop app (Home, session window, request dialog) | ✅ | ✅ |
+| Unattended access, including the login screen and UAC | ✅ Windows service, built; install tested soon | — |
+| Several people at once, each in their own desktop | — | ✅ session broker |
+| Packaging | portable `.exe` | AppImage |
+
+- **Security:**
+  - end-to-end encryption (WebRTC DTLS);
+  - device keys (Ed25519) with a safety number to compare;
+  - the password checked by SPAKE2, so it never crosses the network;
+  - rate-limited attempts;
+  - the person at the computer asked before anyone takes over (unless unattended access is on).
+- **Connection:**
+  - by 9-digit ID through a small Cloudflare Worker, which only introduces the two devices;
+  - direct peer-to-peer where possible, and a TURN relay where not;
+  - sessions survive a network switch.
+- **Optional ADdesk account** to link your devices: passwords stretched on the device, two-factor codes, recovery codes.
+
+## How it works
+
+```
+ viewer ──────── WebRTC (video, input, control; end-to-end encrypted) ─────── host
+    │                                                                         │
+    └──────────── signaling: ID lookup and introduction (Cloudflare Worker) ──┘
+```
+
+- **The host** captures the screen (DXGI on Windows, X11 on Linux), encodes it with H.264 (OpenH264) and streams it over WebRTC ([str0m](https://github.com/algesten/str0m)).
+- **The viewer** decodes the picture and sends back mouse and keyboard events. Keys travel as positions, not characters, so the two keyboard layouts need not match.
+- **The server** is a Cloudflare Worker with Durable Objects and D1. It never sees the picture, the input or the password.
+
+More: [docs/architecture-and-build-plan.md](docs/architecture-and-build-plan.md).
+
+## Getting started
+
+Build from source. You need Rust 1.85 or newer and nasm. On Linux, also the packages in [docs/linux.md](docs/linux.md).
+
+```
+cargo build --release -p addesk-desktop
+```
+
+Then:
+- **The app:** run `addesk-desktop` with no arguments. It shows your ID and one-time password, and lets you connect to another device.
+- **From the command line:** `addesk-desktop host` shares this device; `addesk-desktop view <ID>` connects to another.
+- **Linux AppImage:** see [docs/linux.md](docs/linux.md). The same page covers the session broker (own desktops).
+- **The Windows service** (unattended access): see [docs/windows-service.md](docs/windows-service.md).
+
+By default the devices meet through the project's public signaling server. To run your own, see [server/README.md](server/README.md) and set `ADDESK_SERVER`.
+
+## Repository layout
 
 | Path | Contents |
 |---|---|
-| `crates/addesk-proto` | Message types shared by both ends |
-| `crates/addesk-core` | Session state machine, transport, authentication |
-| `crates/addesk-capture` | Screen capture, one backend per platform |
-| `crates/addesk-codec` | Video encode and decode |
-| `crates/addesk-input` | Mouse and keyboard injection |
-| `crates/addesk-service` | Background service for unattended access |
-| `crates/addesk-desktop` | Desktop app (Windows, Linux) |
-| `crates/addesk-ffi` | Bindings for the Android app |
-| `server/` | Cloudflare Worker (phase 2) |
+| `crates/addesk-proto` | Wire messages shared by both ends, and the signaling protocol |
+| `crates/addesk-core` | Transport (WebRTC), password check, device identity, signaling client, accounts |
+| `crates/addesk-capture` | Screen capture: DXGI and GDI on Windows, X11 on Linux |
+| `crates/addesk-codec` | H.264 encode and decode, colour conversion |
+| `crates/addesk-input` | Mouse and keyboard injection: SendInput, XTEST |
+| `crates/addesk-desktop` | The desktop app and command line (Slint UI), and the Linux session broker |
+| `crates/addesk-service` | The Windows service |
+| `crates/addesk-ffi` | Bindings for the planned Android viewer (placeholder) |
+| `server/` | The signaling and account server (Cloudflare Worker, TypeScript) |
+| `protocol/` | Shared test fixtures that keep Rust and the Worker in step |
+| `packaging/` | AppImage, PAM file and systemd unit for Linux |
+| `docs/` | Design, guides and development notes ([index](docs/README.md)) |
 
-## Build
+## Contributing
 
-```
-cargo build
-cargo test
-```
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem, use private reporting as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and third-party notes.

@@ -79,17 +79,17 @@ On Ubuntu 20.04 (a WSL distro works; that is how the first one was built):
 sudo apt install build-essential pkg-config nasm cmake clang curl wget file imagemagick rsync \
   libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-  libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev
+  libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libpam0g-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 bash packaging/linux/build-appimage.sh
 ```
 
 The script builds the release binary, fetches linuxdeploy (official `continuous` release; set `LINUXDEPLOY_SHA256` to pin a build), renders the icon from `packaging/linux/addesk.svg` and writes the AppImage to `dist/`. Build on the oldest system you want to support: a newer build machine raises the glibc floor.
 
-From Windows with WSL: copy the source to the Linux file system first (building on `/mnt/d` is slow), as in
+From Windows with WSL: copy the source to the Linux file system first (building on `/mnt/...` is slow), as in
 
 ```sh
-rsync -a --exclude target --exclude dist --exclude .git /mnt/d/ADdesk/ ~/addesk/
+rsync -a --exclude target --exclude dist --exclude .git /mnt/c/path/to/ADdesk/ ~/addesk/
 cd ~/addesk && bash packaging/linux/build-appimage.sh
 ```
 

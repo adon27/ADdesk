@@ -4,7 +4,7 @@ rem Each value is generated here and piped straight into `wrangler secret put`,
 rem so it is never shown. Run once: changing ACCOUNT_PEPPER later would make
 rem every account's password stop working.
 rem
-rem   D:\ADdesk\server\scripts\set-account-secrets.cmd
+rem   server\scripts\set-account-secrets.cmd
 rem
 rem A .cmd file, not .ps1: PowerShell's script policy on this PC blocks .ps1.
 

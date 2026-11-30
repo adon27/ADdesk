@@ -8,3 +8,5 @@ node_modules/
 *.keystore
 local.properties
 /dist/
+# Notes about one developer's machine (paths, drives, backups).
+*.local.md
