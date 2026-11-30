@@ -15,6 +15,8 @@ Connect to another computer by its ADdesk ID and control it as if you were sitti
 
 On Linux, ADdesk can also give each remote person **their own desktop** on the same machine, while the person at the computer keeps working undisturbed.
 
+ADdesk is an independent project, written from scratch. It is not affiliated with, endorsed by or connected to AnyDesk Software GmbH, and contains no AnyDesk code. AnyDesk is a trademark of its owner.
+
 > **Status: early development.** The core works and is tested, but there is no installer or signed release yet, and parts are still being built. Expect rough edges and breaking changes.
 
 ## What works today

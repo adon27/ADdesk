@@ -3,6 +3,10 @@ Copyright 2026 Adon Dominic
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
+ADdesk is an independent project, written from scratch. It is not
+affiliated with, endorsed by or connected to AnyDesk Software GmbH, and
+contains no AnyDesk code. AnyDesk is a trademark of its owner.
+
 It depends on third-party open-source components, each under its own
 licence; the full list is in Cargo.lock and server/package-lock.json.
 Video uses OpenH264 (BSD-2-Clause), built from source. Cisco's H.264
