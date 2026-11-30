@@ -1,5 +1,5 @@
 #%PAM-1.0
-# ADdesk session broker: logins for own sessions (phase 6).
+# ADdesk session broker: logins for own sessions.
 # Install as /etc/pam.d/addesk. Uses the system's usual login rules
 # (Debian, Ubuntu, openSUSE: common-*). On Fedora and RHEL use instead:
 #   auth     include password-auth

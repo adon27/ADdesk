@@ -1,4 +1,4 @@
-//! The desktop app (UI 1, docs/ui-tasks.md): Home, the session window and the
+//! The desktop app: Home, the session window and the
 //! being-controlled bar, on top of the same host and viewer as the
 //! command-line modes.
 

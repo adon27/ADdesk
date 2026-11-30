@@ -11,4 +11,4 @@ The task, in your own words, not the feature.
 
 **How you do it today**
 
-Check [docs/roadmap.md](../../docs/roadmap.md) first: it may already be planned.
+Search the existing issues first: it may already be asked for.

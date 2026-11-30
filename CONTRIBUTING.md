@@ -5,7 +5,7 @@ Thank you for your interest in ADdesk. Issues and pull requests are welcome.
 ## Before you start
 
 - For anything larger than a small fix, open an issue first, so we can agree on the approach.
-- Read [docs/architecture-and-build-plan.md](docs/architecture-and-build-plan.md) for how the parts fit together, and [docs/roadmap.md](docs/roadmap.md) for what comes next.
+- The README's "How it works" and "Repository layout" sections show how the parts fit together.
 - Security problems go through private reporting, not issues: see [SECURITY.md](SECURITY.md).
 
 ## Building

@@ -10,3 +10,5 @@ local.properties
 /dist/
 # Notes about one developer's machine (paths, drives, backups).
 *.local.md
+# Internal plans, design notes and handover notes (kept locally, not published).
+/private/

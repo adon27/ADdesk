@@ -25,7 +25,7 @@ Include what you found, how to reproduce it, and what an attacker could do with 
 
 ## How ADdesk is built to resist attack
 
-The design is described in [docs/architecture-and-build-plan.md](docs/architecture-and-build-plan.md) and the phase notes in `docs/`. In short:
+In short:
 - **Encryption:** sessions are encrypted end to end (WebRTC DTLS).
 - **Device identity:** both ends prove their device keys (Ed25519), bound to the session.
 - **The password:** it is checked with SPAKE2, so it never crosses the network and the server never sees it. Wrong attempts are rate-limited.

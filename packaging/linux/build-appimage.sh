@@ -54,7 +54,7 @@ fallback() { # <dir> <soname>...
 fallback xkbcommon libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1
 
 # --appimage-extract-and-run: works without FUSE (containers, WSL, CI).
-# PAM (the session broker, phase 6) must be the system's own: its modules and
+# PAM (the session broker) must be the system's own: its modules and
 # /etc/pam.d are the system's, and a bundled libpam would not match them.
 OUTPUT="dist/ADdesk-$VERSION-$ARCH.AppImage" \
   "$LD" --appimage-extract-and-run \

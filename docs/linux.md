@@ -1,7 +1,7 @@
 # ADdesk on Linux
 
 Date: 2026-11-22
-Status: Linux works as **viewer and host** (X11) and ships as an AppImage. The Wayland host is phase 14.
+Status: Linux works as **viewer and host** (X11) and ships as an AppImage. A Wayland session is not supported as a host yet; log in with an X11 ("Xorg") session.
 
 ## What works on Linux today
 
@@ -12,12 +12,12 @@ Status: Linux works as **viewer and host** (X11) and ships as an AppImage. The W
 | `account …`, `peers …`, `info` | yes | Same as on Windows. |
 | no arguments | the app | Opens ADdesk (Home: your ID and password, connect to another device). Without any display it asks on the console which device to view. |
 | `view-snapshot … --type TEXT` | yes | Types TEXT and Enter on the host, then saves the picture: a headless input check. |
-| `host`, `host-lan` | yes, on X11 | Shares the X11 screen (all monitors as one picture) and takes mouse and keyboard through XTEST. It needs `DISPLAY` and an X11 session; in a Wayland session it says so and stops (Wayland is phase 14). Phase 5, see `phase-5-tasks.md`. |
-| `broker` (as root) | yes | **Own sessions** (phase 6): remote people log in to their own accounts here and each gets their own desktop, while the local user keeps theirs. See "Own sessions" below. |
+| `host`, `host-lan` | yes, on X11 | Shares the X11 screen (all monitors as one picture) and takes mouse and keyboard through XTEST. It needs `DISPLAY` and an X11 session; in a Wayland session it says so and stops. |
+| `broker` (as root) | yes | **Own sessions**: remote people log in to their own accounts here and each gets their own desktop, while the local user keeps theirs. See "Own sessions" below. |
 | `view … --login ACCOUNT`, `view-snapshot … --login ACCOUNT` | yes (all platforms) | Logs in to ACCOUNT on a session broker for its own desktop. The password comes from `ADDESK_LOGIN_PASSWORD`, or is asked for. The app offers the same as "Own session" in its connect prompt. |
 | `loopback`, `snapshot`, `probe-host`, `latency-probe`, `inject-selftest` | not yet | Windows-only test tools. |
 
-## Own sessions (the session broker, phase 6)
+## Own sessions (the session broker)
 
 The broker runs as root and has its own ADdesk ID. A viewer that connects to that ID logs in with an account name and password on this machine (checked by PAM). It then gets that account's own desktop on a headless X server (Xvfb) of its own. Several people can be logged in at once; whoever sits at the machine is not disturbed and sees nothing of them.
 
@@ -43,7 +43,7 @@ The broker runs as root and has its own ADdesk ID. A viewer that connects to tha
 - **Isolation:** each desktop's X server listens on no network port and has its own cookie. Only that account gets the cookie, in a file it owns with mode 0600; the broker keeps the cookies for itself, as root.
 - **The session process:** a helper (`addesk-desktop session-helper`, started by the broker) opens the PAM session, so `pam_systemd` registers it with logind. It starts the desktop as the user, in its own process group, under `dbus-run-session` where that exists.
 
-**Not yet:**
+**Limitations:**
 - One ID for both shared screen and own session: the broker has its own ID.
 - GPU-accelerated desktops (Xorg dummy, Wayland).
 - Sound.
@@ -92,23 +92,3 @@ From Windows with WSL: copy the source to the Linux file system first (building 
 rsync -a --exclude target --exclude dist --exclude .git /mnt/c/path/to/ADdesk/ ~/addesk/
 cd ~/addesk && bash packaging/linux/build-appimage.sh
 ```
-
-## Checks done (2026-11-22)
-
-All against a Windows host by ID through the live Worker, from WSL distros on the same PC. The network was a slow mobile link, so some attempts timed out before reaching the server; those are not counted below.
-
-| Where | What | Result |
-|---|---|---|
-| Ubuntu 20.04 (build machine), release binary and AppImage | `view-snapshot` | 2560x1440 picture, every time the session paired |
-| Ubuntu 20.04 | `view` window (WSLg, X11) | Window shows the picture. Pixels read back with `xwd`: stddev 0.14, not blank. |
-| openSUSE Tumbleweed (glibc 2.44, runtime libraries only, no build tools) | AppImage `info`, `view-snapshot` | Works; picture. |
-| Tumbleweed **without** libxkbcommon-x11 | AppImage `view` window | Bundled pair used; picture (stddev 0.13). The old xkbcommon prints 5 harmless Compose warnings (one rare dead key). |
-| Tumbleweed **with** libxkbcommon-x11 | AppImage `view` window | System pair used; picture; no warnings. |
-| Tumbleweed | no arguments | Asks for the ID; a bad entry is explained and asked again. |
-
-**Learned the hard way:**
-- A bundled libxkbcommon in `usr/lib` overrides the system's newer one and cannot read its Compose files.
-- A bundled libxkbcommon-x11 alone, next to the system's newer core library, **crashes** (it uses the core library's internals).
-- Hence the matched-pair fallback.
-
-**Not tried:** a real Linux desktop on real hardware, native Wayland (WSLg ran it through XWayland), FUSE mounting (WSL has no FUSE; `--appimage-extract-and-run` was used), ARM64.

@@ -15,7 +15,7 @@ Connect to another computer by its ADdesk ID and control it as if you were sitti
 
 On Linux, ADdesk can also give each remote person **their own desktop** on the same machine, while the person at the computer keeps working undisturbed.
 
-> **Status: early development.** The core works and is tested, but there is no installer or signed release yet, and parts are still being built (see the [roadmap](docs/roadmap.md)). Expect rough edges and breaking changes.
+> **Status: early development.** The core works and is tested, but there is no installer or signed release yet, and parts are still being built. Expect rough edges and breaking changes.
 
 ## What works today
 
@@ -51,8 +51,6 @@ On Linux, ADdesk can also give each remote person **their own desktop** on the s
 - **The host** captures the screen (DXGI on Windows, X11 on Linux), encodes it with H.264 (OpenH264) and streams it over WebRTC ([str0m](https://github.com/algesten/str0m)).
 - **The viewer** decodes the picture and sends back mouse and keyboard events. Keys travel as positions, not characters, so the two keyboard layouts need not match.
 - **The server** is a Cloudflare Worker with Durable Objects and D1. It never sees the picture, the input or the password.
-
-More: [docs/architecture-and-build-plan.md](docs/architecture-and-build-plan.md).
 
 ## Getting started
 
@@ -90,7 +88,7 @@ Connecting by IP address on a local network (`host-lan`, `view <IP>`) needs no s
 | `server/` | The signaling and account server (Cloudflare Worker, TypeScript) |
 | `protocol/` | Shared test fixtures that keep Rust and the Worker in step |
 | `packaging/` | AppImage, PAM file and systemd unit for Linux |
-| `docs/` | Design, guides and development notes ([index](docs/README.md)) |
+| `docs/` | Guides: [Linux](docs/linux.md) and [the Windows service](docs/windows-service.md) |
 
 ## Contributing
 

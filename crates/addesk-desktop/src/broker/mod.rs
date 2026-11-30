@@ -3,7 +3,7 @@
 //! It is reachable by its own ADdesk ID and takes several viewers at once.
 //! Each viewer logs in to a real account on this machine (PAM) and gets that
 //! account's own desktop, on a headless X server of its own, while whoever
-//! sits at the machine keeps theirs. Design: docs/phase-6-tasks.md.
+//! sits at the machine keeps theirs. Setup: docs/linux.md.
 //!
 //! - One desktop per account. A dropped viewer can come back to it; a new
 //!   login to an account whose desktop has a viewer takes it over.

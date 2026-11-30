@@ -1,4 +1,4 @@
-//! The ADdesk Windows service (phase 7). See docs/phase-7-tasks.md.
+//! The ADdesk Windows service. See docs/windows-service.md.
 //!
 //! `addesk-service.exe` runs as LocalSystem. It keeps one helper,
 //! `addesk-desktop.exe host --service`, running as SYSTEM in the active

@@ -1,4 +1,4 @@
-# ADdesk session broker: own desktops for accounts on this machine (phase 6).
+# ADdesk session broker: own desktops for accounts on this machine.
 # Install as /etc/systemd/system/addesk-broker.service, then:
 #   systemctl daemon-reload && systemctl enable --now addesk-broker
 # See docs/linux.md ("Own sessions") for the PAM file and the group.

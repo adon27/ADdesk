@@ -1,6 +1,6 @@
 # ADdesk server (signaling Worker)
 
-A Cloudflare Worker that gives each device a 9-digit ID and introduces a viewer to a host so they can set up a direct WebRTC connection (phase 2). It never sees the screen, the input or the connection password: video and input go peer to peer, and the password check (SPAKE2) runs end to end through it.
+A Cloudflare Worker that gives each device a 9-digit ID and introduces a viewer to a host so they can set up a direct WebRTC connection. It never sees the screen, the input or the connection password: video and input go peer to peer, and the password check (SPAKE2) runs end to end through it.
 
 - `POST /v1/devices`: register an Ed25519 public key and get its ID (201 when new, 200 with the same ID when the key is already registered).
 - `GET /v1/devices/{id}/ws`: WebSocket to that ID's Durable Object (`DeviceRoom`). A host connects to its own ID and stays connected; a viewer connects to the ID it wants. Each side answers a challenge by signing it with its device key. The room pairs one viewer with the host, gives both the STUN/TURN servers for the session in `peer_joined`, and relays messages between them.
@@ -62,7 +62,7 @@ Set with `wrangler secret put`, never in `wrangler.jsonc`:
 ## Behaviour worth knowing
 
 - A connection must send its `hello` within 10 s, or it is closed.
-- The newest host connection for an ID wins; the old one is closed (it may be a dead link). For now that also ends any session the old connection had. Keeping a session across a signaling reconnect is part of phase 2 task 7.
+- The newest host connection for an ID wins; the old one is closed (it may be a dead link).
 - When the host leaves, the viewer gets `peer_left` and is closed. When the viewer leaves, the host gets `peer_left` and stays, ready for the next viewer.
 - A client may send the text `ping` and gets `pong`, without waking the Durable Object (a keepalive for NATs and proxies).
-- Registration does not check that the key is a valid curve point: WebCrypto doesn't, and a non-key is harmless, since no signature verifies against it. Rate limits on registration come in phase 4.
+- Registration does not check that the key is a valid curve point: WebCrypto doesn't, and a non-key is harmless, since no signature verifies against it. Registration is rate-limited per address.
